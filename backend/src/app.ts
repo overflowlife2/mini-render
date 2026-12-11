@@ -337,6 +337,7 @@ export async function createMiniRenderApp(
     }
     await discoveryService.startWatcher();
     await caddyService.syncWithRetry(config.demoMode || dockerService.isMock ? 1 : 10, 1000);
+    await redisService.reconcileUsers();
     ddnsService.startScheduler();
     deployService.startGitPoller();
     cronService.start();

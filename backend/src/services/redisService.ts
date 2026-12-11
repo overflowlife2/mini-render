@@ -3,6 +3,7 @@ import Redis from 'ioredis';
 import type { SqliteDb } from '../db/sqlite';
 import { decrypt, encrypt, generateDbPassword } from '../utils/crypto';
 import { toPgIdentifier } from '../utils/slug';
+import { logger } from '../utils/logger';
 import type { AppService } from './appService';
 import type { DeployService } from './deployService';
 import type { DatabaseConnectionInfo, ManagedDatabaseRecord } from './postgresService';
@@ -92,6 +93,14 @@ export class MockRedisAdminDriver implements IRedisAdminDriver {
   async deleteAclUser(username: string): Promise<void> {
     this.users.delete(username);
   }
+
+  getUser(username: string): { password: string; keyPrefix: string } | undefined {
+    return this.users.get(username);
+  }
+
+  clearAll(): void {
+    this.users.clear();
+  }
 }
 
 export class RedisService {
@@ -107,6 +116,27 @@ export class RedisService {
 
   async ping(): Promise<boolean> {
     return this.driver.ping();
+  }
+
+  async reconcileUsers(): Promise<number> {
+    const rows = this.db
+      .prepare("SELECT db_name, username, encrypted_password FROM managed_databases WHERE engine = 'redis'")
+      .all() as Array<{ db_name: string; username: string; encrypted_password: string }>;
+
+    let synced = 0;
+    for (const row of rows) {
+      try {
+        const password = decrypt(row.encrypted_password, this.masterKey);
+        await this.driver.createAclUser(row.username, password, row.db_name);
+        synced++;
+      } catch (err) {
+        logger.warn('Failed to reconcile Redis ACL user on startup', {
+          username: row.username,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return synced;
   }
 
   async createNamespace(name: string): Promise<ManagedDatabaseRecord> {
