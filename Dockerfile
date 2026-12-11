@@ -24,12 +24,19 @@ RUN npm ci --omit=dev --workspace=backend
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
 
-# Install git, postgresql-client (pg_dump/psql for DBaaS), ca-certificates, curl
+# Install git, ca-certificates, curl, gnupg and PostgreSQL 16 client (matching postgres:16-alpine)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
-    postgresql-client \
     ca-certificates \
     curl \
+    gnupg \
+    && install -d -m 0755 /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
+    && pg_dump --version | grep -q ' 16\.' \
+    && psql --version | grep -q ' 16\.' \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy static Docker CLI (multi-arch) so Mini-Render can execute `docker build`
