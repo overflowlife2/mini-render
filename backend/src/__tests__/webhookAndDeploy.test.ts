@@ -84,4 +84,71 @@ describe('webhookAndDeploy', () => {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('keeps old container running and fails deploy if Caddy sync fails', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-deploy-caddy-fail-'));
+    const db = openDatabase(':memory:');
+    const masterKey = 'deploy-test-master-key';
+
+    let caddyShouldFail = false;
+    const settings = new SettingsService(db, masterKey);
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org' });
+    const docker = new MockDockerDriver();
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => {
+      if (caddyShouldFail) {
+        return { ok: false, status: 500, text: async () => 'invalid caddy config' };
+      }
+      return { ok: true, status: 200, text: async () => '' };
+    });
+    const appService = new AppService(db, masterKey, docker, caddy);
+    const deployService = new DeployService(
+      db,
+      appService,
+      docker,
+      caddy,
+      settings,
+      tmpDir,
+      'mini-render-net',
+      1,
+      true,
+    );
+
+    const app = appService.createApp({
+      name: 'LineKakeibo',
+      repoUrl: 'https://github.com/mitsuo/LineKakeibo',
+      branch: 'main',
+      port: 3000,
+    });
+
+    // v1 succeeds
+    const v1 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v1' });
+    await deployService.waitForAppQueue(app.id);
+    expect(deployService.getDeployment(v1.id)?.status).toBe('succeeded');
+    const v1App = appService.getApp(app.id)!;
+    const v1ContainerId = v1App.currentContainerId;
+    expect(v1ContainerId).toBeTruthy();
+
+    // Fail Caddy sync during v2
+    caddyShouldFail = true;
+    const v2 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v2' });
+    await deployService.waitForAppQueue(app.id);
+
+    const v2Done = deployService.getDeployment(v2.id)!;
+    expect(v2Done.status).toBe('failed');
+    expect(v2Done.logs).toContain('Caddy config sync failed');
+
+    // Old v1 container must remain running and active
+    const afterApp = appService.getApp(app.id)!;
+    expect(afterApp.status).toBe('running');
+    expect(afterApp.currentContainerId).toBe(v1ContainerId);
+    expect(afterApp.currentImageTag).toBe(v1App.currentImageTag);
+
+    const v1Container = await docker.inspectContainer(v1ContainerId);
+    expect(v1Container?.state).toBe('running');
+    const allContainers = await docker.listContainers(true);
+    expect(allContainers).toHaveLength(1);
+
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
