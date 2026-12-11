@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Client, type QueryResult } from 'pg';
 import type { SqliteDb } from '../db/sqlite';
@@ -134,6 +135,105 @@ export interface PgConnectionConfig {
   password: string;
 }
 
+export function buildRestorePsqlArgs(adminCfg: PgConnectionConfig, dbName: string): string[] {
+  if (!isValidPgIdentifier(dbName)) {
+    throw new Error(`Invalid PostgreSQL database identifier: "${dbName}"`);
+  }
+  return [
+    '-h',
+    adminCfg.host,
+    '-p',
+    String(adminCfg.port),
+    '-U',
+    adminCfg.user,
+    '-d',
+    dbName,
+    '--single-transaction',
+    '-v',
+    'ON_ERROR_STOP=1',
+  ];
+}
+
+export function buildRestoreOwnershipSql(username: string): string {
+  if (!isValidPgIdentifier(username)) {
+    throw new Error(`Invalid PostgreSQL role identifier: "${username}"`);
+  }
+  const qRole = quotePgIdent(username);
+  const litRole = escapeSqlLiteral(username);
+  return `
+ALTER SCHEMA public OWNER TO ${qRole};
+GRANT ALL ON SCHEMA public TO ${qRole};
+DO $$
+DECLARE
+  rec record;
+BEGIN
+  FOR rec IN
+    SELECT c.relkind, c.relname
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_class'::regclass
+          AND d.objid = c.oid
+          AND d.deptype = 'e'
+      )
+  LOOP
+    IF rec.relkind IN ('r', 'p') THEN
+      EXECUTE format('ALTER TABLE public.%I OWNER TO %I', rec.relname, ${litRole});
+    ELSIF rec.relkind = 'S' THEN
+      EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', rec.relname, ${litRole});
+    ELSIF rec.relkind = 'v' THEN
+      EXECUTE format('ALTER VIEW public.%I OWNER TO %I', rec.relname, ${litRole});
+    ELSIF rec.relkind = 'm' THEN
+      EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', rec.relname, ${litRole});
+    ELSIF rec.relkind = 'f' THEN
+      EXECUTE format('ALTER FOREIGN TABLE public.%I OWNER TO %I', rec.relname, ${litRole});
+    END IF;
+  END LOOP;
+
+  FOR rec IN
+    SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.prokind IN ('f', 'p')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_proc'::regclass
+          AND d.objid = p.oid
+          AND d.deptype = 'e'
+      )
+  LOOP
+    EXECUTE format('ALTER ROUTINE public.%I(%s) OWNER TO %I', rec.proname, rec.args, ${litRole});
+  END LOOP;
+
+  FOR rec IN
+    SELECT t.typname
+    FROM pg_type t
+    JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = 'public'
+      AND t.typtype IN ('e', 'd')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_type'::regclass
+          AND d.objid = t.oid
+          AND d.deptype = 'e'
+      )
+  LOOP
+    EXECUTE format('ALTER TYPE public.%I OWNER TO %I', rec.typname, ${litRole});
+  END LOOP;
+END $$;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO ${qRole};
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO ${qRole};
+GRANT ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA public TO ${qRole};
+ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON TABLES TO ${qRole};
+ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON SEQUENCES TO ${qRole};
+ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON FUNCTIONS TO ${qRole};
+`.trim();
+}
+
 export class RealPostgresAdminDriver implements IPostgresAdminDriver {
   readonly isMock = false;
 
@@ -226,7 +326,9 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       extensions: opts.extensions,
     });
 
-    // Pipe pg_dump --no-owner --no-acl from source into target as the target role
+    // Pipe pg_dump --no-owner --no-acl from source into target in a single transaction,
+    // then restore ownership/privileges to targetUsername before commit
+    const ownershipSql = `\n${buildRestoreOwnershipSql(opts.targetUsername)}\n`;
     await new Promise<void>((resolve, reject) => {
       const dump = spawn(
         'pg_dump',
@@ -246,19 +348,8 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
 
       const restore = spawn(
         'psql',
-        [
-          '-h',
-          this.adminCfg.host,
-          '-p',
-          String(this.adminCfg.port),
-          '-U',
-          opts.targetUsername,
-          '-d',
-          opts.targetDbName,
-          '-v',
-          'ON_ERROR_STOP=1',
-        ],
-        { env: { ...process.env, PGPASSWORD: opts.targetPassword } },
+        buildRestorePsqlArgs(this.adminCfg, opts.targetDbName),
+        { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
       );
 
       let errOut = '';
@@ -269,7 +360,16 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         errOut += c.toString();
       });
 
-      dump.stdout.pipe(restore.stdin);
+      const combinedStream = Readable.from(
+        (async function* () {
+          for await (const chunk of dump.stdout) {
+            yield chunk;
+          }
+          yield Buffer.from(ownershipSql, 'utf8');
+        })(),
+      );
+
+      const pipePromise = pipeline(combinedStream, restore.stdin);
 
       let dumpCode = -1;
       let restoreCode = -1;
@@ -278,8 +378,11 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       const checkDone = () => {
         finished++;
         if (finished < 2) return;
-        if (dumpCode === 0 && restoreCode === 0) resolve();
-        else reject(new Error(`Database clone failed (pg_dump=${dumpCode}, psql=${restoreCode}): ${errOut}`));
+        if (dumpCode === 0 && restoreCode === 0) {
+          pipePromise.then(() => resolve()).catch(reject);
+        } else {
+          reject(new Error(`Database clone failed (pg_dump=${dumpCode}, psql=${restoreCode}): ${errOut}`));
+        }
       };
 
       dump.on('error', reject);
@@ -459,29 +562,21 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
   }
 
   async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {
+    if (!isValidPgIdentifier(dbName) || !isValidPgIdentifier(username)) {
+      throw new Error('Invalid PostgreSQL identifier');
+    }
     if (!fs.existsSync(inputGzPath)) {
       throw new Error(`Backup file not found: ${inputGzPath}`);
     }
-    const password = await this.getRoleTempPasswordPlaceholder(username);
-    void password;
+
+    const ownershipSql = `\n${buildRestoreOwnershipSql(username)}\n`;
 
     await new Promise<void>((resolve, reject) => {
       const gunzip = zlib.createGunzip();
       const input = fs.createReadStream(inputGzPath);
       const psql = spawn(
         'psql',
-        [
-          '-h',
-          this.adminCfg.host,
-          '-p',
-          String(this.adminCfg.port),
-          '-U',
-          this.adminCfg.user,
-          '-d',
-          dbName,
-          '-v',
-          'ON_ERROR_STOP=1',
-        ],
+        buildRestorePsqlArgs(this.adminCfg, dbName),
         { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
       );
 
@@ -490,7 +585,17 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         stderr += c.toString();
       });
 
-      const pipePromise = pipeline(input, gunzip, psql.stdin);
+      const decompressed = input.pipe(gunzip);
+      const combinedStream = Readable.from(
+        (async function* () {
+          for await (const chunk of decompressed) {
+            yield chunk;
+          }
+          yield Buffer.from(ownershipSql, 'utf8');
+        })(),
+      );
+
+      const pipePromise = pipeline(combinedStream, psql.stdin);
       const exitPromise = new Promise<void>((resExit, rejExit) => {
         psql.on('error', rejExit);
         psql.on('close', (code) => {
@@ -502,13 +607,10 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       Promise.all([pipePromise, exitPromise]).then(() => resolve()).catch(reject);
     });
   }
-
-  private async getRoleTempPasswordPlaceholder(_username: string): Promise<string> {
-    return '';
-  }
 }
 
 interface MockTableData {
+  owner: string;
   columns: TableColumnInfo[];
   rows: Array<Record<string, unknown>>;
 }
@@ -529,6 +631,7 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
     const state = this.dbs.get(dbName);
     if (!state) return;
     state.tables.set('users', {
+      owner: state.username,
       columns: [
         { name: 'id', dataType: 'uuid', nullable: false, defaultValue: 'gen_random_uuid()' },
         { name: 'display_name', dataType: 'text', nullable: false, defaultValue: null },
@@ -540,6 +643,7 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
       ],
     });
     state.tables.set('expenses', {
+      owner: state.username,
       columns: [
         { name: 'id', dataType: 'integer', nullable: false, defaultValue: null },
         { name: 'category', dataType: 'text', nullable: false, defaultValue: null },
@@ -590,6 +694,7 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
     if (source) {
       for (const [tName, tData] of source.tables.entries()) {
         clonedTables.set(tName, {
+          owner: opts.targetUsername,
           columns: tData.columns.map((c) => ({ ...c })),
           rows: tData.rows.map((r) => ({ ...r })),
         });
@@ -706,20 +811,64 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
     return gz.length;
   }
 
-  async restoreFromFile(dbName: string, _username: string, inputGzPath: string): Promise<void> {
+  getTableOwners(dbName: string): Record<string, string> {
+    const state = this.dbs.get(dbName);
+    if (!state) return {};
+    const out: Record<string, string> = {};
+    for (const [tName, tData] of state.tables.entries()) {
+      out[tName] = tData.owner;
+    }
+    return out;
+  }
+
+  async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {
+    if (!isValidPgIdentifier(dbName) || !isValidPgIdentifier(username)) {
+      throw new Error('Invalid PostgreSQL identifier');
+    }
     if (!fs.existsSync(inputGzPath)) {
       throw new Error(`Backup file not found: ${inputGzPath}`);
     }
-    const raw = zlib.gunzipSync(fs.readFileSync(inputGzPath)).toString('utf8');
-    const parsed = JSON.parse(raw) as {
-      tables?: Array<{ name: string; columns: TableColumnInfo[]; rows: Array<Record<string, unknown>> }>;
-    };
     const state = this.dbs.get(dbName);
-    if (state && Array.isArray(parsed.tables)) {
+    if (!state) {
+      throw new Error(`Database "${dbName}" does not exist`);
+    }
+
+    const snapshot = new Map<string, MockTableData>();
+    for (const [tName, tData] of state.tables.entries()) {
+      snapshot.set(tName, {
+        owner: tData.owner,
+        columns: tData.columns.map((c) => ({ ...c })),
+        rows: tData.rows.map((r) => ({ ...r })),
+      });
+    }
+
+    try {
+      const raw = zlib.gunzipSync(fs.readFileSync(inputGzPath)).toString('utf8');
+      const parsed = JSON.parse(raw) as {
+        simulateFailure?: boolean;
+        tables?: Array<{ name: string; columns: TableColumnInfo[]; rows: Array<Record<string, unknown>> }>;
+      };
+      if (!Array.isArray(parsed.tables)) {
+        throw new Error('Invalid backup payload: missing tables array');
+      }
       state.tables.clear();
       for (const t of parsed.tables) {
-        state.tables.set(t.name, { columns: t.columns, rows: t.rows });
+        if (!t.name || !Array.isArray(t.columns) || !Array.isArray(t.rows)) {
+          throw new Error(`Corrupted table entry in backup: ${t.name || 'unknown'}`);
+        }
+        state.tables.set(t.name, {
+          owner: username,
+          columns: t.columns,
+          rows: t.rows,
+        });
       }
+      if (parsed.simulateFailure) {
+        throw new Error('Simulated mid-restore failure');
+      }
+    } catch (err) {
+      // Atomic rollback to previous tables
+      state.tables = snapshot;
+      throw err;
     }
   }
 }
