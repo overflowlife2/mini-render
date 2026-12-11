@@ -147,16 +147,27 @@ describe.skipIf(!PG_TEST_HOST)('RealPostgresAdminDriver PostgreSQL 16 restore co
            WHERE d.datname = $1`,
           [dbName],
         );
+        const findSettingValue = (entries: string[] | null | undefined, paramName: string): string | undefined => {
+          const target = paramName.toLowerCase();
+          for (const entry of entries || []) {
+            const eqIdx = entry.indexOf('=');
+            if (eqIdx > 0 && entry.slice(0, eqIdx).toLowerCase() === target) {
+              return entry.slice(eqIdx + 1);
+            }
+          }
+          return undefined;
+        };
+
         const roleRow = settingsRes.rows.find((row) => row.role_name === ownerRole);
-        const searchPathEntry = (roleRow?.set_config || []).find((s) => s.startsWith('search_path='));
-        expect(searchPathEntry).toBeDefined();
-        expect(splitPgGucList(searchPathEntry!.slice('search_path='.length))).toEqual([
+        const searchPathVal = findSettingValue(roleRow?.set_config, 'search_path');
+        expect(searchPathVal).toBeDefined();
+        expect(splitPgGucList(searchPathVal!)).toEqual([
           'app_data',
           'public',
         ]);
 
         const dbRow = settingsRes.rows.find((row) => row.role_name === null);
-        expect(dbRow?.set_config || []).toContain('timezone=Asia/Tokyo');
+        expect(findSettingValue(dbRow?.set_config, 'timezone')).toBe('Asia/Tokyo');
 
         const privRes = await verifyPg.query<{
           custom_owner_connect: boolean;
