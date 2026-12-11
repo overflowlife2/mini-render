@@ -165,14 +165,17 @@ describe('postgresService (DBaaS)', () => {
     expect(names.stagingDbName.length).toBeLessThanOrEqual(48);
     expect(names.oldDbName.length).toBeLessThanOrEqual(48);
 
-    const createAdminRecorder = (failOnQueryMatch?: RegExp) => {
+    const createAdminRecorder = (failOnQuery?: (sql: string, callIndex: number) => Error | null) => {
       const queries: Array<{ db: string; sql: string; params?: unknown[] }> = [];
+      let callCount = 0;
       const factory = (database: string): PgAdminClientLike => ({
         connect: async () => undefined,
         query: async (sql: string, params?: unknown[]) => {
+          const idx = callCount++;
           queries.push({ db: database, sql, params });
-          if (failOnQueryMatch && failOnQueryMatch.test(sql)) {
-            throw new Error(`Simulated admin query failure: ${sql}`);
+          if (failOnQuery) {
+            const err = failOnQuery(sql, idx);
+            if (err) throw err;
           }
           return { rows: [], rowCount: 0 };
         },
@@ -244,13 +247,28 @@ describe('postgresService (DBaaS)', () => {
     expect(sqlLog.some((s) => s.startsWith(`[${targetDbArg}] ALTER SCHEMA public OWNER TO "mr_app_u"`))).toBe(
       true,
     );
-    expect(sqlLog.some((s) => s.includes('ALTER DATABASE "mr_app" WITH ALLOW_CONNECTIONS = false'))).toBe(true);
-    expect(sqlLog.some((s) => s.includes('pg_terminate_backend(pid, 5000)'))).toBe(true);
-    expect(sqlLog.some((s) => /ALTER DATABASE "mr_app" RENAME TO "mr_app_old_[0-9a-f]{8}"/.test(s))).toBe(true);
-    expect(
-      sqlLog.some((s) => s.includes(`ALTER DATABASE "${targetDbArg}" RENAME TO "mr_app"`)),
-    ).toBe(true);
-    expect(sqlLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_old_[0-9a-f]{8}"/.test(s))).toBe(true);
+
+    const beginIdx = sqlLog.findIndex((s) => s === '[postgres] BEGIN');
+    const disallowIdx = sqlLog.findIndex((s) =>
+      s.includes('ALTER DATABASE "mr_app" WITH ALLOW_CONNECTIONS = false'),
+    );
+    const renameOldIdx = sqlLog.findIndex((s) =>
+      /ALTER DATABASE "mr_app" RENAME TO "mr_app_old_[0-9a-f]{8}"/.test(s),
+    );
+    const renameStagingIdx = sqlLog.findIndex((s) =>
+      s.includes(`ALTER DATABASE "${targetDbArg}" RENAME TO "mr_app"`),
+    );
+    const commitIdx = sqlLog.findIndex((s) => s === '[postgres] COMMIT');
+    const dropOldIdx = sqlLog.findIndex((s) =>
+      /DROP DATABASE IF EXISTS "mr_app_old_[0-9a-f]{8}"/.test(s),
+    );
+
+    expect(beginIdx).toBeGreaterThan(-1);
+    expect(disallowIdx).toBeGreaterThan(beginIdx);
+    expect(renameOldIdx).toBeGreaterThan(disallowIdx);
+    expect(renameStagingIdx).toBeGreaterThan(renameOldIdx);
+    expect(commitIdx).toBeGreaterThan(renameStagingIdx);
+    expect(dropOldIdx).toBeGreaterThan(commitIdx);
 
     // 3. Failing psql drops staging DB and never touches live database
     const failPsqlRecorder = createAdminRecorder();
@@ -266,24 +284,52 @@ describe('postgresService (DBaaS)', () => {
     expect(failPsqlLog.some((s) => s.includes('ALLOW_CONNECTIONS = false'))).toBe(false);
     expect(failPsqlLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_rst_[0-9a-f]{8}"/.test(s))).toBe(true);
 
-    // 4. Failure during second RENAME restores original DB name + ALLOW_CONNECTIONS = true and drops staging DB
-    const failSwapRecorder = createAdminRecorder(/RENAME TO "mr_app"$/);
+    // 4. Connection loss on second RENAME rolls back transaction (leaving original DB intact) and drops staging DB
+    const failSwapRecorder = createAdminRecorder((sql) =>
+      /RENAME TO "mr_app"$/.test(sql) ? new Error('Connection terminated unexpectedly') : null,
+    );
     const failSwapDriver = new RealPostgresAdminDriver(
       { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
       makeSpawn(0),
       failSwapRecorder.factory,
     );
     await expect(failSwapDriver.restoreFromFile('mr_app', 'mr_app_u', validPath)).rejects.toThrow(
-      /Simulated admin query failure/,
+      /Connection terminated unexpectedly/,
     );
     const swapRollbackLog = failSwapRecorder.queries.map((q) => q.sql);
+    expect(swapRollbackLog).toContain('BEGIN');
+    expect(swapRollbackLog).toContain('ROLLBACK');
+    expect(swapRollbackLog).not.toContain('COMMIT');
+    expect(swapRollbackLog.some((s) => /RENAME TO "mr_app"$/.test(s))).toBe(true);
+    // Must not issue manual post-rename-back recovery because ROLLBACK atomically restores original DB
     expect(swapRollbackLog.some((s) => /ALTER DATABASE "mr_app_old_[0-9a-f]{8}" RENAME TO "mr_app"/.test(s))).toBe(
-      true,
-    );
-    expect(swapRollbackLog.some((s) => s.includes('ALTER DATABASE "mr_app" WITH ALLOW_CONNECTIONS = true'))).toBe(
-      true,
+      false,
     );
     expect(swapRollbackLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_rst_[0-9a-f]{8}"/.test(s))).toBe(true);
+
+    // 4b. Busy database race (SQLSTATE 55006) rolls back and retries swap cleanly
+    let sawBusyOnce = false;
+    const busyRetryRecorder = createAdminRecorder((sql) => {
+      if (!sawBusyOnce && /RENAME TO "mr_app_old_/.test(sql)) {
+        sawBusyOnce = true;
+        const err = new Error('database "mr_app" is being accessed by other users') as Error & {
+          code?: string;
+        };
+        err.code = '55006';
+        return err;
+      }
+      return null;
+    });
+    const busyRetryDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      makeSpawn(0),
+      busyRetryRecorder.factory,
+    );
+    await expect(busyRetryDriver.restoreFromFile('mr_app', 'mr_app_u', validPath)).resolves.toBeUndefined();
+    const busyLog = busyRetryRecorder.queries.map((q) => q.sql);
+    expect(busyLog.filter((s) => s === 'BEGIN')).toHaveLength(2);
+    expect(busyLog.filter((s) => s === 'ROLLBACK')).toHaveLength(1);
+    expect(busyLog.filter((s) => s === 'COMMIT')).toHaveLength(1);
 
     // 5. backupToFile omits --clean/--if-exists and keeps --no-owner --no-acl
     const dumpArgsList: string[][] = [];

@@ -659,51 +659,47 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       // 2. Restore into the isolated staging database inside a single transaction
       await this.runPsqlFile(stagingDbName, tempSqlPath);
 
-      // 3. Swap the verified staging database into place atomically
+      // 3. Swap the verified staging database into place atomically in a single transaction
       await this.withAdminClient('postgres', async (client) => {
-        let connectionsDisabled = false;
-        let renamedOriginal = false;
-        let renamedStaging = false;
-        try {
-          await client.query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = false`);
-          connectionsDisabled = true;
+        const maxSwapAttempts = 3;
+        for (let attempt = 1; attempt <= maxSwapAttempts; attempt++) {
+          await client.query('BEGIN');
+          try {
+            await client.query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = false`);
 
-          await client.query(
-            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
-            [dbName],
-          );
-          await client.query(
-            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
-            [stagingDbName],
-          );
+            await client.query(
+              'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+              [dbName],
+            );
+            await client.query(
+              'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+              [stagingDbName],
+            );
 
-          await client.query(
-            `ALTER DATABASE ${quotePgIdent(dbName)} RENAME TO ${quotePgIdent(oldDbName)}`,
-          );
-          renamedOriginal = true;
+            await client.query(
+              `ALTER DATABASE ${quotePgIdent(dbName)} RENAME TO ${quotePgIdent(oldDbName)}`,
+            );
+            await client.query(
+              `ALTER DATABASE ${quotePgIdent(stagingDbName)} RENAME TO ${quotePgIdent(dbName)}`,
+            );
 
-          await client.query(
-            `ALTER DATABASE ${quotePgIdent(stagingDbName)} RENAME TO ${quotePgIdent(dbName)}`,
-          );
-          renamedStaging = true;
-          stagingCreated = false;
-        } catch (swapErr) {
-          if (renamedOriginal && !renamedStaging) {
-            await client
-              .query(`ALTER DATABASE ${quotePgIdent(oldDbName)} RENAME TO ${quotePgIdent(dbName)}`)
-              .catch(() => undefined);
-            await client
-              .query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = true`)
-              .catch(() => undefined);
-          } else if (connectionsDisabled && !renamedOriginal) {
-            await client
-              .query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = true`)
-              .catch(() => undefined);
+            await client.query('COMMIT');
+            stagingCreated = false;
+            break;
+          } catch (swapErr) {
+            await client.query('ROLLBACK').catch(() => undefined);
+            const errCode = (swapErr as { code?: string } | null)?.code;
+            const errMsg = swapErr instanceof Error ? swapErr.message : String(swapErr);
+            const isBusy = errCode === '55006' || /is being accessed by other users/i.test(errMsg);
+            if (isBusy && attempt < maxSwapAttempts) {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              continue;
+            }
+            throw swapErr;
           }
-          throw swapErr;
         }
 
-        // Best-effort cleanup of replaced pre-restore database
+        // Best-effort cleanup of replaced pre-restore database (outside transaction block)
         try {
           await client.query(
             'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
