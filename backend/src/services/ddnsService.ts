@@ -263,6 +263,8 @@ export class DdnsService {
     defaultZoneId: string,
     force: boolean,
   ): Promise<number> {
+    if (this.demoMode) return 0;
+
     const rows = this.db
       .prepare('SELECT id, provider, hostname, last_ip, last_status, enabled FROM ddns_records WHERE enabled = 1')
       .all() as Array<{

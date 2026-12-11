@@ -74,4 +74,44 @@ describe('ddnsService', () => {
     expect(res.baseDomain).toBe('203-0-113-99.sslip.io');
     db.close();
   });
+
+  it('suppresses per-app DDNS external requests in demo mode even with tokens and enabled records', async () => {
+    const db = openDatabase(':memory:');
+    const settings = new SettingsService(db, 'test-master');
+    settings.updateMany({
+      ddns_provider: 'duckdns',
+      ddns_domain: 'mitsuo-oci',
+      ddns_token: 'real-duck-token',
+      ddns_zone_id: 'real-zone-id',
+      base_domain: 'mitsuo-oci.duckdns.org',
+    });
+
+    const docker = new MockDockerDriver();
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+    }));
+
+    let fetchCount = 0;
+    const ddns = new DdnsService(
+      db,
+      settings,
+      caddy,
+      async () => {
+        fetchCount++;
+        return { ok: true, status: 200, text: async () => 'OK' };
+      },
+      true,
+    );
+
+    ddns.createRecord({ provider: 'duckdns', hostname: 'legacy-app.duckdns.org' });
+    ddns.createRecord({ provider: 'cloudflare', hostname: 'legacy-cf.example.com' });
+
+    const res = await ddns.syncAll(true);
+    expect(res.status).toBe('ok');
+    expect(res.recordsUpdated).toBe(0);
+    expect(fetchCount).toBe(0);
+    db.close();
+  });
 });
