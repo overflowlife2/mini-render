@@ -559,7 +559,12 @@ export class DeployService {
           throw new Error(`New container ${newContainerName} exited immediately after startup`);
         }
         if (app.serviceType === 'web' && app.healthcheckPath) {
-          await this.verifyHttpHealthcheck(newContainerName, app.port, app.healthcheckPath, appendLog);
+          try {
+            await this.verifyHttpHealthcheck(newContainerName, app.port, app.healthcheckPath, appendLog);
+          } catch (hcErr) {
+            await this.dockerService.stopAndRemoveContainer(newContainerId);
+            throw hcErr;
+          }
         }
       }
 

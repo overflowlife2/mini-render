@@ -220,4 +220,67 @@ describe('webhookAndDeploy', () => {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('removes newly started container if HTTP healthcheck fails during real container swap', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-deploy-hc-fail-'));
+    const db = openDatabase(':memory:');
+    const masterKey = 'deploy-test-master-key';
+
+    const settings = new SettingsService(db, masterKey);
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org' });
+    const docker = new MockDockerDriver();
+    // Simulate non-mock docker branch so startup inspect + verifyHttpHealthcheck runs
+    Object.defineProperty(docker, 'isMock', { value: false });
+
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+    }));
+    const appService = new AppService(db, masterKey, docker, caddy);
+    const deployService = new DeployService(
+      db,
+      appService,
+      docker,
+      caddy,
+      settings,
+      tmpDir,
+      'mini-render-net',
+      1,
+      false,
+    );
+
+    const app = appService.createApp({
+      name: 'Healthcheck-App',
+      sourceType: 'image',
+      dockerImage: 'nginx:alpine',
+      port: 80,
+      healthcheckPath: '/health',
+    });
+
+    // Override private verifyHttpHealthcheck: succeed for v1, fail for v2
+    let shouldFailHc = false;
+    (deployService as unknown as { verifyHttpHealthcheck: () => Promise<void> }).verifyHttpHealthcheck =
+      async () => {
+        if (shouldFailHc) throw new Error('Healthcheck failed at /health');
+      };
+
+    const v1 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v1' });
+    await deployService.waitForAppQueue(app.id);
+    expect(deployService.getDeployment(v1.id)?.status).toBe('succeeded');
+    const v1ContainerId = appService.getApp(app.id)!.currentContainerId;
+
+    shouldFailHc = true;
+    const v2 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v2' });
+    await deployService.waitForAppQueue(app.id);
+    expect(deployService.getDeployment(v2.id)?.status).toBe('failed');
+
+    const allContainers = await docker.listContainers(true);
+    expect(allContainers).toHaveLength(1);
+    expect(allContainers[0].id).toBe(v1ContainerId);
+    expect(appService.getApp(app.id)!.currentContainerId).toBe(v1ContainerId);
+
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
