@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS apps (
   memory_limit_mb INTEGER NOT NULL DEFAULT 512,
   cpu_limit REAL NOT NULL DEFAULT 1.0,
   cron_schedule TEXT NOT NULL DEFAULT '',
+  cron_enabled INTEGER NOT NULL DEFAULT 1,
   auto_deploy INTEGER NOT NULL DEFAULT 1,
   auto_poll_interval_sec INTEGER NOT NULL DEFAULT 0,
   webhook_secret_enc TEXT NOT NULL DEFAULT '',

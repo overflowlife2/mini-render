@@ -28,6 +28,7 @@ export interface AppRecord {
   memoryLimitMb: number;
   cpuLimit: number;
   cronSchedule: string;
+  cronEnabled: boolean;
   autoDeploy: boolean;
   autoPollIntervalSec: number;
   status: string;
@@ -135,10 +136,10 @@ export class AppService {
           id, name, slug, service_type, source_type, repo_url, branch,
           dockerfile_path, build_context, docker_image, port, subdomain,
           custom_domains, healthcheck_path, memory_limit_mb, cpu_limit,
-          cron_schedule, auto_deploy, auto_poll_interval_sec, webhook_secret_enc,
+          cron_schedule, cron_enabled, auto_deploy, auto_poll_interval_sec, webhook_secret_enc,
           status, current_container_id, current_image_tag, last_commit_sha,
           last_deployed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, '', '', '', NULL, ?, ?)`,
       )
       .run(
         id,
@@ -439,6 +440,7 @@ export class AppService {
       memoryLimitMb: Number(r.memory_limit_mb || 512),
       cpuLimit: Number(r.cpu_limit || 1.0),
       cronSchedule: String(r.cron_schedule || ''),
+      cronEnabled: Number(r.cron_enabled ?? 1) === 1,
       autoDeploy: Number(r.auto_deploy) === 1,
       autoPollIntervalSec: Number(r.auto_poll_interval_sec || 0),
       status: String(r.status || 'stopped'),

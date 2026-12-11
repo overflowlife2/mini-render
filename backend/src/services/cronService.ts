@@ -131,6 +131,7 @@ export class CronService {
       .filter(
         (a) =>
           a.serviceType === 'cron' &&
+          a.cronEnabled &&
           a.status === 'scheduled' &&
           a.cronSchedule &&
           (a.currentImageTag || a.dockerImage),

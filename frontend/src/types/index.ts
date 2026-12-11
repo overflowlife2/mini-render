@@ -28,6 +28,7 @@ export interface AppRecord {
   memoryLimitMb: number;
   cpuLimit: number;
   cronSchedule: string;
+  cronEnabled?: boolean;
   autoDeploy: boolean;
   autoPollIntervalSec: number;
   status: string;

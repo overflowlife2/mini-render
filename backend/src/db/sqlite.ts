@@ -16,7 +16,16 @@ export function openDatabase(dbFilePath: string): SqliteDb {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_SQL);
+  runMigrations(db);
   return db;
+}
+
+function runMigrations(db: SqliteDb): void {
+  const appCols = db.prepare('PRAGMA table_info(apps)').all() as Array<{ name: string }>;
+  if (!appCols.some((c) => c.name === 'cron_enabled')) {
+    db.exec('ALTER TABLE apps ADD COLUMN cron_enabled INTEGER NOT NULL DEFAULT 1;');
+    db.exec("UPDATE apps SET cron_enabled = 0 WHERE service_type = 'cron' AND status = 'stopped';");
+  }
 }
 
 export function recordAuditLog(

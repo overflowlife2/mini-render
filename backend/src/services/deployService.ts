@@ -180,10 +180,13 @@ export class DeployService {
     if (app.serviceType === 'cron') {
       if (app.currentImageTag || app.dockerImage) {
         this.db
-          .prepare('UPDATE apps SET status = ?, updated_at = ? WHERE id = ?')
+          .prepare('UPDATE apps SET status = ?, cron_enabled = 1, updated_at = ? WHERE id = ?')
           .run('scheduled', new Date().toISOString(), appId);
         return this.appService.getApp(appId)!;
       }
+      this.db
+        .prepare('UPDATE apps SET cron_enabled = 1, updated_at = ? WHERE id = ?')
+        .run(new Date().toISOString(), appId);
       await this.triggerDeploy(appId, {
         trigger: 'manual',
         commitMessage: 'Build & schedule cron job',
@@ -221,9 +224,15 @@ export class DeployService {
     if (app.currentContainerId) {
       await this.dockerService.stopAndRemoveContainer(app.currentContainerId);
     }
-    this.db
-      .prepare('UPDATE apps SET status = ?, current_container_id = ?, updated_at = ? WHERE id = ?')
-      .run('stopped', '', new Date().toISOString(), appId);
+    if (app.serviceType === 'cron') {
+      this.db
+        .prepare('UPDATE apps SET status = ?, cron_enabled = 0, current_container_id = ?, updated_at = ? WHERE id = ?')
+        .run('stopped', '', new Date().toISOString(), appId);
+    } else {
+      this.db
+        .prepare('UPDATE apps SET status = ?, current_container_id = ?, updated_at = ? WHERE id = ?')
+        .run('stopped', '', new Date().toISOString(), appId);
+    }
     if (app.serviceType === 'web') {
       await this.caddyService.sync();
     }
@@ -498,18 +507,25 @@ export class DeployService {
       const now = new Date().toISOString();
 
       if (app.serviceType === 'cron') {
+        const freshApp = this.appService.getApp(appId);
+        const cronEnabled = freshApp ? freshApp.cronEnabled : app.cronEnabled;
+        const nextStatus = cronEnabled ? 'scheduled' : 'stopped';
         this.db
           .prepare(
             `UPDATE apps SET
-               status = 'scheduled',
+               status = ?,
                current_image_tag = ?,
                last_commit_sha = ?,
                last_deployed_at = ?,
                updated_at = ?
              WHERE id = ?`,
           )
-          .run(targetImageTag, commitSha, now, now, appId);
-        appendLog(`Cron image ready (${targetImageTag}). Scheduled at "${app.cronSchedule}".`);
+          .run(nextStatus, targetImageTag, commitSha, now, now, appId);
+        appendLog(
+          cronEnabled
+            ? `Cron image ready (${targetImageTag}). Scheduled at "${app.cronSchedule}".`
+            : `Cron image ready (${targetImageTag}). Schedule remains paused (stopped).`,
+        );
         updateStatus('succeeded', { imageTag: targetImageTag, commitSha, commitMessage });
         return;
       }
@@ -621,9 +637,18 @@ export class DeployService {
       const msg = maskSecrets(err instanceof Error ? err.message : String(err), secretsToMask);
       appendLog(`ERROR: ${msg}`);
       updateStatus('failed');
-      // Keep running status if previous container is still alive
+      // Keep running/paused status if previous container or paused cron exists
       const latestApp = this.appService.getApp(appId);
-      if (latestApp && !latestApp.currentContainerId) {
+      if (latestApp?.serviceType === 'cron') {
+        const fallbackStatus = !latestApp.cronEnabled
+          ? 'stopped'
+          : latestApp.currentImageTag || latestApp.dockerImage
+            ? 'scheduled'
+            : 'failed';
+        this.db
+          .prepare('UPDATE apps SET status = ?, updated_at = ? WHERE id = ?')
+          .run(fallbackStatus, new Date().toISOString(), appId);
+      } else if (latestApp && !latestApp.currentContainerId) {
         this.db
           .prepare('UPDATE apps SET status = ?, updated_at = ? WHERE id = ?')
           .run('failed', new Date().toISOString(), appId);
