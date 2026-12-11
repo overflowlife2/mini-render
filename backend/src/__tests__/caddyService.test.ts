@@ -71,11 +71,13 @@ describe('caddyService', () => {
 
     let receivedPath = '';
     let receivedHost = '';
+    let receivedOrigin: string | undefined = 'unexpected';
     let receivedBody = '';
 
     const server = http.createServer((req, res) => {
       receivedPath = req.url || '';
       receivedHost = req.headers.host || '';
+      receivedOrigin = req.headers.origin;
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
@@ -92,6 +94,7 @@ describe('caddyService', () => {
       expect(status.lastSyncStatus).toBe('ok');
       expect(receivedPath).toBe('/load');
       expect(receivedHost).toBe('localhost');
+      expect(receivedOrigin).toBeUndefined();
       expect(receivedBody).toContain('panel.mitsuo.duckdns.org');
       const parsed = JSON.parse(receivedBody) as { admin: { listen: string } };
       expect(parsed.admin.listen).toBe(`unix/${sockPath}|0600`);

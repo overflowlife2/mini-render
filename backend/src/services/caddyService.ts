@@ -52,7 +52,6 @@ export function createDefaultCaddyFetcher(): FetchLike {
           headers: {
             'Content-Type': 'application/json',
             Host: 'localhost',
-            Origin: 'http://localhost',
             'Content-Length': String(bodyBuf.length),
             ...(init?.headers || {}),
           },
