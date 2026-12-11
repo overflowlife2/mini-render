@@ -177,6 +177,21 @@ export class DeployService {
     const app = this.appService.getApp(appId);
     if (!app) throw new Error(`App not found: ${appId}`);
 
+    if (app.serviceType === 'cron') {
+      if (app.currentImageTag || app.dockerImage) {
+        this.db
+          .prepare('UPDATE apps SET status = ?, updated_at = ? WHERE id = ?')
+          .run('scheduled', new Date().toISOString(), appId);
+        return this.appService.getApp(appId)!;
+      }
+      await this.triggerDeploy(appId, {
+        trigger: 'manual',
+        commitMessage: 'Build & schedule cron job',
+      });
+      await this.waitForAppQueue(appId);
+      return this.appService.getApp(appId)!;
+    }
+
     if (app.currentContainerId) {
       const info = await this.dockerService.inspectContainer(app.currentContainerId);
       if (info) {
@@ -208,8 +223,10 @@ export class DeployService {
     }
     this.db
       .prepare('UPDATE apps SET status = ?, current_container_id = ?, updated_at = ? WHERE id = ?')
-      .run(app.serviceType === 'cron' ? 'scheduled' : 'stopped', '', new Date().toISOString(), appId);
-    await this.caddyService.sync();
+      .run('stopped', '', new Date().toISOString(), appId);
+    if (app.serviceType === 'web') {
+      await this.caddyService.sync();
+    }
     return this.appService.getApp(appId)!;
   }
 

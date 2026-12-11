@@ -128,7 +128,13 @@ export class CronService {
 
     const cronApps = this.appService
       .listApps()
-      .filter((a) => a.serviceType === 'cron' && a.cronSchedule && (a.currentImageTag || a.dockerImage));
+      .filter(
+        (a) =>
+          a.serviceType === 'cron' &&
+          a.status === 'scheduled' &&
+          a.cronSchedule &&
+          (a.currentImageTag || a.dockerImage),
+      );
 
     for (const app of cronApps) {
       if (isValidCronExpression(app.cronSchedule) && matchesCron(app.cronSchedule, now)) {

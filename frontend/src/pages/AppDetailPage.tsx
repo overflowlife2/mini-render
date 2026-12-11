@@ -274,35 +274,33 @@ export const AppDetailPage: React.FC<AppDetailPageProps> = ({ appId, onBack, onD
             今すぐデプロイ
           </button>
           {app.serviceType !== 'cron' && (
-            <>
-              <button
-                disabled={actionBusy}
-                onClick={() => void handleLifecycle('restart')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                再起動
-              </button>
-              {app.status === 'running' ? (
-                <button
-                  disabled={actionBusy}
-                  onClick={() => void handleLifecycle('stop')}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  停止
-                </button>
-              ) : (
-                <button
-                  disabled={actionBusy}
-                  onClick={() => void handleLifecycle('start')}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  起動
-                </button>
-              )}
-            </>
+            <button
+              disabled={actionBusy}
+              onClick={() => void handleLifecycle('restart')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              再起動
+            </button>
+          )}
+          {app.status === 'running' || (app.serviceType === 'cron' && app.status === 'scheduled') ? (
+            <button
+              disabled={actionBusy}
+              onClick={() => void handleLifecycle('stop')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <Square className="h-3.5 w-3.5" />
+              停止
+            </button>
+          ) : (
+            <button
+              disabled={actionBusy}
+              onClick={() => void handleLifecycle('start')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 hover:bg-emerald-500/20"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {app.serviceType === 'cron' ? '再開' : '起動'}
+            </button>
           )}
         </div>
       </div>

@@ -178,26 +178,25 @@ export const AppsPage: React.FC<AppsPageProps> = ({ baseDomain, onSelectApp }) =
                     <Rocket className="h-3 w-3" />
                     デプロイ
                   </button>
-                  {app.serviceType !== 'cron' &&
-                    (app.status === 'running' ? (
-                      <button
-                        disabled={busyId === app.id}
-                        onClick={() => void handleAction(app.id, 'stop')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                      >
-                        <Square className="h-3 w-3" />
-                        停止
-                      </button>
-                    ) : (
-                      <button
-                        disabled={busyId === app.id}
-                        onClick={() => void handleAction(app.id, 'start')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
-                      >
-                        <Play className="h-3 w-3" />
-                        起動
-                      </button>
-                    ))}
+                  {app.status === 'running' || (app.serviceType === 'cron' && app.status === 'scheduled') ? (
+                    <button
+                      disabled={busyId === app.id}
+                      onClick={() => void handleAction(app.id, 'stop')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                    >
+                      <Square className="h-3 w-3" />
+                      停止
+                    </button>
+                  ) : (
+                    <button
+                      disabled={busyId === app.id}
+                      onClick={() => void handleAction(app.id, 'start')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
+                    >
+                      <Play className="h-3 w-3" />
+                      {app.serviceType === 'cron' ? '再開' : '起動'}
+                    </button>
+                  )}
                   <button
                     onClick={() => onSelectApp(app.id)}
                     className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
