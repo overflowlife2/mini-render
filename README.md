@@ -63,8 +63,8 @@ ssh -L 3000:127.0.0.1:3000 ubuntu@<OCIパブリックIP>
 サーバー上でワンタイムセットアップトークンを確認し、ローカルブラウザで `http://127.0.0.1:3000/` を開いて **ユーザー名・パスワード・セットアップトークン** を入力し、初回管理者アカウントを作成します（完了後、ファイル版のトークンは自動削除されます）。
 
 ```bash
-# .env の SETUP_TOKEN（空・""・未設定の場合は自動生成された ./data/setup-token）を確認
-sed -n 's/^SETUP_TOKEN=//p' .env 2>/dev/null | tr -d "\"'\r\t " | grep -m1 . || cat ./data/setup-token
+# Docker Compose が解釈した SETUP_TOKEN（空・未設定の場合は /data/setup-token）を取得
+docker compose exec -T mini-render node -e 'const fs=require("fs");const v=(process.env.SETUP_TOKEN||"").trim();console.log(v&&!v.startsWith("change-me-")?v:fs.readFileSync("/data/setup-token","utf8").trim())'
 ```
 
 ### 3. OCI コンソールの VCN セキュリティリスト設定（初回登録後に公開）
