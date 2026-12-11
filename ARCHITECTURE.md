@@ -15,7 +15,8 @@ Mini-Render は、OCI Free Tier のような単一 VPS (ARM64 / AMD64) 上で最
 3. **`mini-render-postgres` (Shared PostgreSQL 16 DBaaS)**
    - アプリごとに専有ユーザー (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) と専用データベースを作成し、`PUBLIC` 権限を剥奪して分離
 4. **`mini-render-redis` (Shared Redis 7 DBaaS)**
-   - Redis 7 ACL (`ACL SETUSER <user> on ><pass> ~<prefix>:* +@all -@dangerous`) によるキー空間分離
+   - Redis 7 ACL (`ACL SETUSER <user> on resetpass ><pass> resetkeys ~<prefix>:* +@all -@dangerous`) によるキー空間分離
+   - `--aclfile /data/users.acl` と `ACL SAVE` により ACL を永続化しつつ、`SystemContainerWatcher` が `mini-render-redis` の Docker `start` イベントを検知して自動再同期するため、Redis 単体再起動時も ACL ユーザーが即時復旧する
 
 ---
 

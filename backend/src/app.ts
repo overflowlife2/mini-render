@@ -352,6 +352,10 @@ export async function createMiniRenderApp(
       logger.info('Detected mini-render-caddy start event; resyncing Caddy routes');
       await caddyService.syncWithRetry(retryAttempts, 1000);
     },
+    onRedisRestart: async () => {
+      logger.info('Detected mini-render-redis start event; reconciling Redis ACL users');
+      await redisService.reconcileUsersWithRetry(retryAttempts, 1000);
+    },
   });
 
   const startSchedulers = async () => {
@@ -365,7 +369,7 @@ export async function createMiniRenderApp(
     await discoveryService.startWatcher();
     await systemWatcher.start();
     await caddyService.syncWithRetry(retryAttempts, 1000);
-    await redisService.reconcileUsers();
+    await redisService.reconcileUsersWithRetry(retryAttempts, 1000);
     ddnsService.startScheduler();
     deployService.startGitPoller();
     cronService.start();

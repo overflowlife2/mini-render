@@ -8,6 +8,13 @@ import type { AppService } from './appService';
 import type { DeployService } from './deployService';
 import type { DatabaseConnectionInfo, ManagedDatabaseRecord } from './postgresService';
 
+export interface RedisClientLike {
+  connect(): Promise<unknown>;
+  ping(): Promise<string>;
+  call(command: string, ...args: string[]): Promise<unknown>;
+  disconnect(): void;
+}
+
 export interface IRedisAdminDriver {
   readonly isMock: boolean;
   ping(): Promise<boolean>;
@@ -22,9 +29,13 @@ export class RealRedisAdminDriver implements IRedisAdminDriver {
     private readonly host: string,
     private readonly port: number,
     private readonly adminPassword: string,
+    private readonly clientFactory?: () => RedisClientLike,
   ) {}
 
-  private createClient(): Redis {
+  private createClient(): RedisClientLike {
+    if (this.clientFactory) {
+      return this.clientFactory();
+    }
     return new Redis({
       host: this.host,
       port: this.port,
@@ -33,6 +44,19 @@ export class RealRedisAdminDriver implements IRedisAdminDriver {
       maxRetriesPerRequest: 1,
       connectTimeout: 4000,
     });
+  }
+
+  private async persistAcl(client: RedisClientLike): Promise<void> {
+    try {
+      await client.call('ACL', 'SAVE');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('not configured to use an acl file')) {
+        logger.debug('Redis ACL SAVE skipped because Redis was started without aclfile');
+        return;
+      }
+      throw err;
+    }
   }
 
   async ping(): Promise<boolean> {
@@ -57,11 +81,14 @@ export class RealRedisAdminDriver implements IRedisAdminDriver {
         'SETUSER',
         username,
         'on',
+        'resetpass',
         `>${password}`,
+        'resetkeys',
         `~${keyPrefix}:*`,
         '+@all',
         '-@dangerous',
       );
+      await this.persistAcl(client);
     } finally {
       client.disconnect();
     }
@@ -72,6 +99,7 @@ export class RealRedisAdminDriver implements IRedisAdminDriver {
     try {
       await client.connect();
       await client.call('ACL', 'DELUSER', username);
+      await this.persistAcl(client);
     } finally {
       client.disconnect();
     }
@@ -137,6 +165,26 @@ export class RedisService {
       }
     }
     return synced;
+  }
+
+  async reconcileUsersWithRetry(maxAttempts = 10, delayMs = 1000): Promise<number> {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM managed_databases WHERE engine = 'redis'")
+      .get() as { cnt: number };
+    if (Number(row.cnt) === 0) {
+      return 0;
+    }
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (await this.driver.ping()) {
+        break;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    return this.reconcileUsers();
   }
 
   async createNamespace(name: string): Promise<ManagedDatabaseRecord> {

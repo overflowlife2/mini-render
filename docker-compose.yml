@@ -97,21 +97,37 @@ services:
     image: redis:7-alpine
     container_name: mini-render-redis
     restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD}"
     command:
-      - "redis-server"
-      - "--appendonly"
-      - "yes"
-      - "--requirepass"
-      - "${REDIS_PASSWORD}"
+      - "sh"
+      - "-ec"
+      - |
+        umask 077
+        ACL_FILE="/data/users.acl"
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          PASS_HASH="$$(printf '%s' "$$REDIS_PASSWORD" | sha256sum | awk '{print $$1}')"
+          DEFAULT_LINE="user default on #$$PASS_HASH ~* &* +@all"
+        else
+          DEFAULT_LINE="user default on nopass ~* &* +@all"
+        fi
+        if [ -f "$$ACL_FILE" ]; then
+          { printf '%s\n' "$$DEFAULT_LINE"; grep -v '^user default ' "$$ACL_FILE" || true; } > "$${ACL_FILE}.tmp"
+        else
+          printf '%s\n' "$$DEFAULT_LINE" > "$${ACL_FILE}.tmp"
+        fi
+        mv "$${ACL_FILE}.tmp" "$$ACL_FILE"
+        exec docker-entrypoint.sh redis-server --appendonly yes --aclfile "$$ACL_FILE"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping; else redis-cli ping; fi | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
     labels:
       mini-render.system: "true"
+      mini-render.role: "redis"
     networks:
       - mini-render-net
 
