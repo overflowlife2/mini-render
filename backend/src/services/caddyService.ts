@@ -424,9 +424,26 @@ export class CaddyService {
   }
 
   async sync(): Promise<CaddySyncStatus> {
-    const { config, routes } = await this.generateConfig();
-    const json = JSON.stringify(config, null, 2);
     const now = new Date().toISOString();
+    let json = '';
+    let routeCount = 0;
+
+    try {
+      const { config, routes } = await this.generateConfig();
+      json = JSON.stringify(config, null, 2);
+      routeCount = routes.length;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastStatus = {
+        lastSyncAt: now,
+        lastSyncStatus: 'error',
+        lastError: `Config generation failed: ${msg}`,
+        routeCount: this.lastStatus.routeCount,
+        lastConfigJson: this.lastStatus.lastConfigJson,
+      };
+      logger.warn('Caddy config generation failed', { error: msg });
+      return this.lastStatus;
+    }
 
     try {
       const controller = new AbortController();
@@ -444,7 +461,7 @@ export class CaddyService {
           lastSyncAt: now,
           lastSyncStatus: 'error',
           lastError: `HTTP ${res.status}: ${body}`,
-          routeCount: routes.length,
+          routeCount,
           lastConfigJson: json,
         };
         logger.warn('Caddy config reload failed', { status: res.status, body });
@@ -453,7 +470,7 @@ export class CaddyService {
           lastSyncAt: now,
           lastSyncStatus: 'ok',
           lastError: '',
-          routeCount: routes.length,
+          routeCount,
           lastConfigJson: json,
         };
       }
@@ -463,7 +480,7 @@ export class CaddyService {
         lastSyncAt: now,
         lastSyncStatus: 'offline',
         lastError: msg,
-        routeCount: routes.length,
+        routeCount,
         lastConfigJson: json,
       };
       logger.debug('Caddy Admin API unreachable (offline/demo)', { error: msg });

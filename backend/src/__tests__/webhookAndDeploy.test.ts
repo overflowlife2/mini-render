@@ -151,4 +151,73 @@ describe('webhookAndDeploy', () => {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('rolls back container swap when Caddy config generation throws during docker listContainers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-deploy-caddy-throw-'));
+    const db = openDatabase(':memory:');
+    const masterKey = 'deploy-test-master-key';
+
+    const settings = new SettingsService(db, masterKey);
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org' });
+    const docker = new MockDockerDriver();
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+    }));
+    const appService = new AppService(db, masterKey, docker, caddy);
+    const deployService = new DeployService(
+      db,
+      appService,
+      docker,
+      caddy,
+      settings,
+      tmpDir,
+      'mini-render-net',
+      1,
+      true,
+    );
+
+    const app = appService.createApp({
+      name: 'LineKakeibo',
+      repoUrl: 'https://github.com/mitsuo/LineKakeibo',
+      branch: 'main',
+      port: 3000,
+    });
+
+    // v1 succeeds
+    const v1 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v1' });
+    await deployService.waitForAppQueue(app.id);
+    const v1App = appService.getApp(app.id)!;
+    const v1ContainerId = v1App.currentContainerId;
+    expect(deployService.getDeployment(v1.id)?.status).toBe('succeeded');
+
+    // Simulate Docker failure during Caddy config generation in v2
+    const origListContainers = docker.listContainers.bind(docker);
+    let throwList = true;
+    docker.listContainers = async (all) => {
+      if (throwList) throw new Error('Docker socket transient error');
+      return origListContainers(all);
+    };
+
+    const v2 = await deployService.triggerDeploy(app.id, { trigger: 'manual', commitMessage: 'v2' });
+    await deployService.waitForAppQueue(app.id);
+    throwList = false;
+
+    const v2Done = deployService.getDeployment(v2.id)!;
+    expect(v2Done.status).toBe('failed');
+    expect(v2Done.logs).toContain('Docker socket transient error');
+
+    const afterApp = appService.getApp(app.id)!;
+    expect(afterApp.status).toBe('running');
+    expect(afterApp.currentContainerId).toBe(v1ContainerId);
+    expect(afterApp.currentImageTag).toBe(v1App.currentImageTag);
+
+    const allContainers = await docker.listContainers(true);
+    expect(allContainers).toHaveLength(1);
+    expect(allContainers[0].id).toBe(v1ContainerId);
+
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

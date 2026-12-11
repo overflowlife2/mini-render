@@ -570,8 +570,7 @@ export class DeployService {
         .run(newContainerId, targetImageTag, commitSha, now, now, appId);
 
       if (app.serviceType === 'web') {
-        const syncStatus = await this.caddyService.sync();
-        if (syncStatus.lastSyncStatus !== 'ok') {
+        const rollbackNewContainer = async () => {
           const rollbackStatus = previousState.currentContainerId ? 'running' : 'failed';
           this.db
             .prepare(
@@ -594,9 +593,18 @@ export class DeployService {
               appId,
             );
           await this.dockerService.stopAndRemoveContainer(newContainerId);
-          throw new Error(
-            `Caddy config sync failed (${syncStatus.lastSyncStatus}): ${syncStatus.lastError || 'unknown error'}`,
-          );
+        };
+
+        try {
+          const syncStatus = await this.caddyService.sync();
+          if (syncStatus.lastSyncStatus !== 'ok') {
+            throw new Error(
+              `Caddy config sync failed (${syncStatus.lastSyncStatus}): ${syncStatus.lastError || 'unknown error'}`,
+            );
+          }
+        } catch (syncErr) {
+          await rollbackNewContainer();
+          throw syncErr;
         }
         appendLog('Updated Caddy reverse proxy & TLS routing.');
       }
