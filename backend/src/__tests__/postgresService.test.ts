@@ -399,31 +399,39 @@ describe('postgresService (DBaaS)', () => {
     expect(dumpArgsList[0]).not.toContain('--clean');
     expect(dumpArgsList[0]).not.toContain('--if-exists');
 
-    // 6. Failing pg_dump in backupToFile leaves no partial .sql.gz or .tmp file on disk
-    const failBackupSpawn = (() => {
-      const proc = new EventEmitter() as EventEmitter & {
-        stderr: PassThrough;
-        stdout: PassThrough;
-      };
-      proc.stderr = new PassThrough();
-      proc.stdout = new PassThrough();
-      setImmediate(() => {
-        proc.stdout.write('-- partial dump\n');
-        proc.stdout.end();
-        proc.stderr.write('pg_dump: simulated server disconnect');
-        proc.emit('close', 1);
-      });
-      return proc;
-    }) as unknown as typeof import('node:child_process').spawn;
+    // 6. Failing pg_dump in backupToFile waits for write stream close and leaves no partial .sql.gz or .tmp file
+    const makeFailBackupSpawn = (endStdoutBeforeClose: boolean) =>
+      (() => {
+        const proc = new EventEmitter() as EventEmitter & {
+          stderr: PassThrough;
+          stdout: PassThrough;
+        };
+        proc.stderr = new PassThrough();
+        proc.stdout = new PassThrough();
+        setImmediate(() => {
+          proc.stdout.write('-- partial dump\n');
+          if (endStdoutBeforeClose) {
+            proc.stdout.end();
+          }
+          proc.stderr.write('pg_dump: simulated server disconnect');
+          proc.emit('close', 1);
+        });
+        return proc;
+      }) as unknown as typeof import('node:child_process').spawn;
 
-    const failDriver = new RealPostgresAdminDriver(
-      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
-      failBackupSpawn,
-    );
-    const outPath = path.join(tmpDir, 'out', 'failed-backup.sql.gz');
-    await expect(failDriver.backupToFile('mr_app', outPath)).rejects.toThrow(/pg_dump exited with code 1/);
-    expect(fs.existsSync(outPath)).toBe(false);
-    expect(fs.existsSync(`${outPath}.tmp`)).toBe(false);
+    for (const endStdout of [true, false]) {
+      const failDriver = new RealPostgresAdminDriver(
+        { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+        makeFailBackupSpawn(endStdout),
+      );
+      const outPath = path.join(tmpDir, 'out', `failed-backup-${String(endStdout)}.sql.gz`);
+      await expect(failDriver.backupToFile('mr_app', outPath)).rejects.toThrow(
+        /pg_dump exited with code 1/,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(fs.existsSync(outPath)).toBe(false);
+      expect(fs.existsSync(`${outPath}.tmp`)).toBe(false);
+    }
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

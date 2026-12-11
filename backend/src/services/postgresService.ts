@@ -672,56 +672,74 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
     fs.mkdirSync(path.dirname(outputGzPath), { recursive: true });
     const tmpGzPath = `${outputGzPath}.tmp`;
     try {
-      await new Promise<void>((resolve, reject) => {
-        const dump = this.spawnFn(
-          'pg_dump',
-          [
-            '-h',
-            this.adminCfg.host,
-            '-p',
-            String(this.adminCfg.port),
-            '-U',
-            this.adminCfg.user,
-            '--no-owner',
-            '--no-acl',
-            dbName,
-          ],
-          { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
-        );
+      const dump = this.spawnFn(
+        'pg_dump',
+        [
+          '-h',
+          this.adminCfg.host,
+          '-p',
+          String(this.adminCfg.port),
+          '-U',
+          this.adminCfg.user,
+          '--no-owner',
+          '--no-acl',
+          dbName,
+        ],
+        { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
+      );
 
-        let stderr = '';
-        dump.stderr.on('data', (c) => {
-          stderr += c.toString();
-        });
-
-        const gzip = zlib.createGzip();
-        const out = fs.createWriteStream(tmpGzPath);
-
-        let pipeErr: unknown = null;
-        const pipePromise = pipeline(dump.stdout, gzip, out).catch((err) => {
-          pipeErr = err;
-        });
-        const exitPromise = new Promise<void>((resExit, rejExit) => {
-          dump.on('error', rejExit);
-          dump.on('close', (code) => {
-            if (code === 0) resExit();
-            else rejExit(new Error(`pg_dump exited with code ${code}: ${stderr}`));
-          });
-        });
-
-        Promise.all([pipePromise, exitPromise])
-          .then(() => {
-            if (pipeErr) reject(pipeErr);
-            else resolve();
-          })
-          .catch(reject);
+      let stderr = '';
+      dump.stderr.on('data', (c) => {
+        stderr += c.toString();
       });
+
+      const gzip = zlib.createGzip();
+      const out = fs.createWriteStream(tmpGzPath);
+      const outClosed = new Promise<void>((resolve) => {
+        if (out.closed) resolve();
+        else out.once('close', () => resolve());
+      });
+
+      const pipePromise = pipeline(dump.stdout, gzip, out);
+      const exitPromise = new Promise<void>((resExit, rejExit) => {
+        dump.on('error', (spawnErr) => {
+          if (dump.stdout && !dump.stdout.destroyed) {
+            dump.stdout.destroy();
+          }
+          if (!out.closed) {
+            out.destroy();
+          }
+          rejExit(spawnErr);
+        });
+        dump.on('close', (code) => {
+          if (code === 0) {
+            resExit();
+          } else {
+            if (dump.stdout && !dump.stdout.destroyed) {
+              dump.stdout.destroy();
+            }
+            rejExit(new Error(`pg_dump exited with code ${code}: ${stderr}`));
+          }
+        });
+      });
+
+      const [exitRes, pipeRes] = await Promise.allSettled([exitPromise, pipePromise]);
+      if (!out.closed) {
+        out.destroy();
+      }
+      await outClosed;
+
+      if (exitRes.status === 'rejected') {
+        throw exitRes.reason;
+      }
+      if (pipeRes.status === 'rejected') {
+        throw pipeRes.reason;
+      }
+
       fs.renameSync(tmpGzPath, outputGzPath);
       return fs.statSync(outputGzPath).size;
     } catch (err) {
-      if (fs.existsSync(tmpGzPath)) {
-        fs.unlinkSync(tmpGzPath);
-      }
+      fs.rmSync(tmpGzPath, { force: true });
       throw err;
     }
   }
