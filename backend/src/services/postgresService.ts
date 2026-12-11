@@ -142,6 +142,118 @@ export interface PgAdminClientLike {
   end(): Promise<void>;
 }
 
+export interface DbRoleSettingRow {
+  roleName: string | null;
+  setConfig: string[] | null;
+}
+
+const GUC_LIST_QUOTE_PARAMS = new Set([
+  'local_preload_libraries',
+  'output_plugin_libraries',
+  'search_path',
+  'session_preload_libraries',
+  'shared_preload_libraries',
+  'temp_tablespaces',
+  'unix_socket_directories',
+]);
+
+function quotePgDoubleIdent(ident: string): string {
+  if (!ident || ident.includes('\0')) {
+    throw new Error('Invalid PostgreSQL identifier');
+  }
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function quotePgConfigParam(param: string): string {
+  const parts = param.split('.');
+  if (parts.length === 0 || parts.some((p) => !p)) {
+    throw new Error(`Invalid PostgreSQL configuration parameter: "${param}"`);
+  }
+  return parts.map(quotePgDoubleIdent).join('.');
+}
+
+export function splitPgGucList(raw: string): string[] {
+  const out: string[] = [];
+  const len = raw.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (raw[i] === ' ' || raw[i] === '\t' || raw[i] === '\n' || raw[i] === '\r')) {
+      i++;
+    }
+    if (i >= len) break;
+
+    if (raw[i] === '"') {
+      i++;
+      let item = '';
+      while (i < len) {
+        if (raw[i] === '"') {
+          if (i + 1 < len && raw[i + 1] === '"') {
+            item += '"';
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        item += raw[i++];
+      }
+      out.push(item);
+      while (i < len && raw[i] !== ',') i++;
+      if (i < len && raw[i] === ',') i++;
+    } else {
+      let item = '';
+      while (i < len && raw[i] !== ',') {
+        item += raw[i++];
+      }
+      const trimmed = item.trim();
+      if (trimmed.length > 0) {
+        out.push(trimmed);
+      }
+      if (i < len && raw[i] === ',') i++;
+    }
+  }
+
+  return out;
+}
+
+export function buildCopyDbRoleSettingsSql(targetDbName: string, rows: DbRoleSettingRow[]): string[] {
+  if (!isValidPgIdentifier(targetDbName)) {
+    throw new Error(`Invalid PostgreSQL database identifier: "${targetDbName}"`);
+  }
+  const stmts: string[] = [];
+  const quotedDb = quotePgIdent(targetDbName);
+
+  for (const row of rows) {
+    for (const entry of row.setConfig || []) {
+      const eqIdx = entry.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const paramName = entry.slice(0, eqIdx).trim();
+      const rawValue = entry.slice(eqIdx + 1);
+      if (!paramName) continue;
+
+      let valueSql: string;
+      if (GUC_LIST_QUOTE_PARAMS.has(paramName.toLowerCase())) {
+        const items = splitPgGucList(rawValue);
+        valueSql = items.length > 0 ? items.map(escapeSqlLiteral).join(', ') : "''";
+      } else {
+        valueSql = escapeSqlLiteral(rawValue);
+      }
+
+      const quotedParam = quotePgConfigParam(paramName);
+      if (row.roleName === null) {
+        stmts.push(`ALTER DATABASE ${quotedDb} SET ${quotedParam} TO ${valueSql}`);
+      } else {
+        stmts.push(
+          `ALTER ROLE ${quotePgDoubleIdent(row.roleName)} IN DATABASE ${quotedDb} SET ${quotedParam} TO ${valueSql}`,
+        );
+      }
+    }
+  }
+
+  return stmts;
+}
+
 export function buildRestoreStagingDbNames(dbName: string): {
   stagingDbName: string;
   oldDbName: string;
@@ -675,6 +787,28 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
               'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
               [stagingDbName],
             );
+
+            // Preserve DB-level and role-in-DB runtime settings (e.g. search_path) onto staging DB OID before swap
+            const settingsRes = await client.query(
+              `SELECT
+                 r.rolname AS role_name,
+                 rs.setconfig AS set_config
+               FROM pg_db_role_setting rs
+               JOIN pg_database d ON d.oid = rs.setdatabase
+               LEFT JOIN pg_roles r ON r.oid = rs.setrole
+               WHERE d.datname = $1
+                 AND (rs.setrole = 0 OR r.rolname IS NOT NULL)`,
+              [dbName],
+            );
+            const settingRows: DbRoleSettingRow[] = (
+              settingsRes.rows as Array<{ role_name?: string | null; set_config?: unknown }>
+            ).map((row) => ({
+              roleName: row.role_name ?? null,
+              setConfig: Array.isArray(row.set_config) ? row.set_config.map(String) : null,
+            }));
+            for (const stmt of buildCopyDbRoleSettingsSql(stagingDbName, settingRows)) {
+              await client.query(stmt);
+            }
 
             await client.query(
               `ALTER DATABASE ${quotePgIdent(dbName)} RENAME TO ${quotePgIdent(oldDbName)}`,

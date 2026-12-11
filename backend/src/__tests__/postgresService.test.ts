@@ -12,6 +12,7 @@ import { CaddyService } from '../services/caddyService';
 import { AppService } from '../services/appService';
 import { DeployService } from '../services/deployService';
 import {
+  buildCopyDbRoleSettingsSql,
   buildRestoreOwnershipSql,
   buildRestorePsqlArgs,
   buildRestoreStagingDbNames,
@@ -19,6 +20,7 @@ import {
   type PgAdminClientLike,
   PostgresService,
   RealPostgresAdminDriver,
+  splitPgGucList,
 } from '../services/postgresService';
 
 describe('postgresService (DBaaS)', () => {
@@ -148,6 +150,24 @@ describe('postgresService (DBaaS)', () => {
     expect(() =>
       buildRestorePsqlArgs({ host: 'postgres', port: 5432, user: 'postgres', password: 'pw' }, 'bad db!'),
     ).toThrow();
+
+    expect(splitPgGucList('"$user", app_data, "my,schema", public')).toEqual([
+      '$user',
+      'app_data',
+      'my,schema',
+      'public',
+    ]);
+    expect(
+      buildCopyDbRoleSettingsSql('mr_kakeibo_rst_12345678', [
+        { roleName: 'mr_kakeibo_u', setConfig: ['search_path="$user", app_data, public'] },
+        { roleName: null, setConfig: ['timezone=Asia/Tokyo', 'app.env=prod=1', 'search_path='] },
+      ]),
+    ).toEqual([
+      `ALTER ROLE "mr_kakeibo_u" IN DATABASE "mr_kakeibo_rst_12345678" SET "search_path" TO '$user', 'app_data', 'public'`,
+      `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "timezone" TO 'Asia/Tokyo'`,
+      `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "app"."env" TO 'prod=1'`,
+      `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "search_path" TO ''`,
+    ]);
   });
 
   it('stages restore in a clean empty DB, swaps atomically, and rolls back cleanly on failures', async () => {
@@ -176,6 +196,15 @@ describe('postgresService (DBaaS)', () => {
           if (failOnQuery) {
             const err = failOnQuery(sql, idx);
             if (err) throw err;
+          }
+          if (sql.includes('FROM pg_db_role_setting')) {
+            return {
+              rows: [
+                { role_name: 'mr_app_u', set_config: ['search_path=app_data, public'] },
+                { role_name: null, set_config: ['timezone=Asia/Tokyo'] },
+              ],
+              rowCount: 2,
+            };
           }
           return { rows: [], rowCount: 0 };
         },
@@ -265,7 +294,18 @@ describe('postgresService (DBaaS)', () => {
 
     expect(beginIdx).toBeGreaterThan(-1);
     expect(disallowIdx).toBeGreaterThan(beginIdx);
-    expect(renameOldIdx).toBeGreaterThan(disallowIdx);
+    const copyRoleSettingIdx = sqlLog.findIndex((s) =>
+      s.includes(
+        `ALTER ROLE "mr_app_u" IN DATABASE "${targetDbArg}" SET "search_path" TO 'app_data', 'public'`,
+      ),
+    );
+    const copyDbSettingIdx = sqlLog.findIndex((s) =>
+      s.includes(`ALTER DATABASE "${targetDbArg}" SET "timezone" TO 'Asia/Tokyo'`),
+    );
+    expect(copyRoleSettingIdx).toBeGreaterThan(disallowIdx);
+    expect(copyDbSettingIdx).toBeGreaterThan(disallowIdx);
+    expect(renameOldIdx).toBeGreaterThan(copyRoleSettingIdx);
+    expect(renameOldIdx).toBeGreaterThan(copyDbSettingIdx);
     expect(renameStagingIdx).toBeGreaterThan(renameOldIdx);
     expect(commitIdx).toBeGreaterThan(renameStagingIdx);
     expect(dropOldIdx).toBeGreaterThan(commitIdx);
