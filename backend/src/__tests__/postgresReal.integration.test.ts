@@ -1,0 +1,150 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from 'pg';
+import { describe, expect, it } from 'vitest';
+import { RealPostgresAdminDriver } from '../services/postgresService';
+
+const PG_TEST_HOST = process.env.PG_TEST_HOST || '';
+const PG_TEST_PORT = Number(process.env.PG_TEST_PORT || 5432);
+const PG_TEST_USER = process.env.PG_TEST_USER || 'postgres';
+const PG_TEST_PASSWORD = process.env.PG_TEST_PASSWORD || 'postgres';
+
+describe.skipIf(!PG_TEST_HOST)('RealPostgresAdminDriver PostgreSQL 16 restore contract', () => {
+  it('restores schemas/data from backup while preserving settings, owner revokes, connlimit, and grantor chains', async () => {
+    const adminCfg = {
+      host: PG_TEST_HOST,
+      port: PG_TEST_PORT,
+      user: PG_TEST_USER,
+      password: PG_TEST_PASSWORD,
+    };
+    const driver = new RealPostgresAdminDriver(adminCfg);
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const dbName = `mr_pg16_${suffix}`;
+    const ownerRole = `${dbName}_u`;
+    const grantorRole = ` mr_grantor_${suffix} `;
+    const readerRole = ` mr_reader_${suffix} `;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-pg16-real-'));
+    const backupGzPath = path.join(tmpDir, `${dbName}.sql.gz`);
+
+    const connectAdmin = async (database = 'postgres') => {
+      const c = new Client({
+        host: adminCfg.host,
+        port: adminCfg.port,
+        user: adminCfg.user,
+        password: adminCfg.password,
+        database,
+      });
+      await c.connect();
+      return c;
+    };
+
+    const qIdent = (ident: string) => `"${ident.replace(/"/g, '""')}"`;
+
+    try {
+      await driver.createRoleAndDatabase({
+        dbName,
+        username: ownerRole,
+        password: 'OwnerPass123!',
+        extensions: ['uuid-ossp'],
+      });
+
+      const pgAdmin = await connectAdmin('postgres');
+      try {
+        await pgAdmin.query(`CREATE ROLE ${qIdent(grantorRole)} WITH LOGIN PASSWORD 'GrantPass123!'`);
+        await pgAdmin.query(`CREATE ROLE ${qIdent(readerRole)} WITH LOGIN PASSWORD 'ReadPass123!'`);
+      } finally {
+        await pgAdmin.end();
+      }
+
+      const dbAdmin = await connectAdmin(dbName);
+      try {
+        await dbAdmin.query(`SET LOCAL ROLE ${qIdent(ownerRole)}`);
+        await dbAdmin.query(`CREATE SCHEMA app_data`);
+        await dbAdmin.query(`CREATE TABLE app_data.v1 (id uuid DEFAULT uuid_generate_v4(), note text)`);
+        await dbAdmin.query(`INSERT INTO app_data.v1 (note) VALUES ('from-backup')`);
+      } finally {
+        await dbAdmin.end();
+      }
+
+      await driver.backupToFile(dbName, backupGzPath);
+
+      // Post-backup schema additions and live DB metadata/ACL customizations
+      const postDb = await connectAdmin(dbName);
+      try {
+        await postDb.query(`CREATE TABLE app_data.v2 (id int)`);
+        await postDb.query(`UPDATE app_data.v1 SET note = 'mutated-after-backup'`);
+      } finally {
+        await postDb.end();
+      }
+
+      const metaAdmin = await connectAdmin('postgres');
+      try {
+        await metaAdmin.query(`ALTER ROLE ${qIdent(ownerRole)} IN DATABASE ${qIdent(dbName)} SET search_path TO 'app_data', 'public'`);
+        await metaAdmin.query(`ALTER DATABASE ${qIdent(dbName)} SET timezone TO 'Asia/Tokyo'`);
+        await metaAdmin.query(`ALTER DATABASE ${qIdent(dbName)} WITH CONNECTION LIMIT 7`);
+        await metaAdmin.query(`GRANT CONNECT ON DATABASE ${qIdent(dbName)} TO ${qIdent(grantorRole)} WITH GRANT OPTION`);
+        await metaAdmin.query(`SET SESSION AUTHORIZATION '${grantorRole.replace(/'/g, "''")}'`);
+        await metaAdmin.query(`GRANT CONNECT ON DATABASE ${qIdent(dbName)} TO ${qIdent(readerRole)}`);
+        await metaAdmin.query(`RESET SESSION AUTHORIZATION`);
+        await metaAdmin.query(`REVOKE CONNECT ON DATABASE ${qIdent(dbName)} FROM ${qIdent(ownerRole)}`);
+      } finally {
+        await metaAdmin.end();
+      }
+
+      await driver.restoreFromFile(dbName, ownerRole, backupGzPath);
+
+      const verifyDb = await connectAdmin(dbName);
+      try {
+        const tablesRes = await verifyDb.query<{ relname: string }>(
+          `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'app_data' ORDER BY c.relname`,
+        );
+        expect(tablesRes.rows.map((r) => r.relname)).toEqual(['v1']);
+
+        const rowsRes = await verifyDb.query<{ note: string }>('SELECT note FROM app_data.v1');
+        expect(rowsRes.rows.map((r) => r.note)).toEqual(['from-backup']);
+      } finally {
+        await verifyDb.end();
+      }
+
+      const verifyPg = await connectAdmin('postgres');
+      try {
+        const connRes = await verifyPg.query<{ datconnlimit: number }>(
+          'SELECT datconnlimit FROM pg_database WHERE datname = $1',
+          [dbName],
+        );
+        expect(connRes.rows[0]?.datconnlimit).toBe(7);
+
+        const privRes = await verifyPg.query<{ owner_connect: boolean; reader_connect: boolean }>(
+          `SELECT
+             has_database_privilege($1, $3, 'CONNECT') AS owner_connect,
+             has_database_privilege($2, $3, 'CONNECT') AS reader_connect`,
+          [ownerRole, readerRole, dbName],
+        );
+        expect(privRes.rows[0]).toEqual({ owner_connect: false, reader_connect: true });
+
+        // Revoking grantor CASCADE must cascade to readerRole, proving exact grantor preservation
+        await verifyPg.query(
+          `REVOKE CONNECT ON DATABASE ${qIdent(dbName)} FROM ${qIdent(grantorRole)} CASCADE`,
+        );
+        const afterCascadeRes = await verifyPg.query<{ reader_connect: boolean }>(
+          `SELECT has_database_privilege($1, $2, 'CONNECT') AS reader_connect`,
+          [readerRole, dbName],
+        );
+        expect(afterCascadeRes.rows[0]?.reader_connect).toBe(false);
+      } finally {
+        await verifyPg.end();
+      }
+    } finally {
+      await driver.dropDatabaseAndRole(dbName, ownerRole).catch(() => undefined);
+      const cleanup = await connectAdmin('postgres').catch(() => null);
+      if (cleanup) {
+        await cleanup.query(`DROP ROLE IF EXISTS ${qIdent(readerRole)}`).catch(() => undefined);
+        await cleanup.query(`DROP ROLE IF EXISTS ${qIdent(grantorRole)}`).catch(() => undefined);
+        await cleanup.end().catch(() => undefined);
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

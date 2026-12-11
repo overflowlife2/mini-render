@@ -177,7 +177,8 @@ function orderDbAclEntries(entries: DbAclEntry[], ownerName: string | null): Nor
     const priv = entry.privilegeType.trim().toUpperCase();
     if (!ALLOWED_DB_PRIVILEGES.has(priv)) return;
     remaining.push({
-      grantorName: entry.grantorName?.trim() || null,
+      grantorName:
+        entry.grantorName && entry.grantorName.length > 0 ? entry.grantorName : null,
       granteeName: entry.granteeName ?? null,
       privilegeType: priv,
       isGrantable: Boolean(entry.isGrantable),
@@ -244,7 +245,7 @@ export function buildCopyDbMetadataSql(targetDbName: string, meta: DbMetadataCop
     throw new Error(`Invalid PostgreSQL database identifier: "${targetDbName}"`);
   }
   const quotedDb = quotePgIdent(targetDbName);
-  const ownerName = meta.ownerName?.trim() || null;
+  const ownerName = meta.ownerName && meta.ownerName.length > 0 ? meta.ownerName : null;
   const stmts: string[] = [];
 
   if (
@@ -885,6 +886,15 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
     }
   }
 
+  /**
+   * Restores a `.sql.gz` backup into a clean staging database and swaps it into place atomically.
+   *
+   * Restore contract:
+   * - Restored from backup snapshot: schemas, tables, sequences, views, routines, types, extensions, data.
+   * - Preserved from the pre-restore live database (copied inside the `BEGIN ... COMMIT` swap transaction):
+   *   database owner (`datdba`), connection limit (`datconnlimit`), database ACLs (`datacl`, including
+   *   revoked owner/PUBLIC grants and `grantor` delegation chains), and DB/role runtime settings (`pg_db_role_setting`).
+   */
   async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {
     if (!isValidPgIdentifier(dbName) || !isValidPgIdentifier(username)) {
       throw new Error('Invalid PostgreSQL identifier');
@@ -990,7 +1000,10 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
             const connectionLimit =
               rawConnLimit !== null && rawConnLimit !== undefined ? Number(rawConnLimit) : null;
             const hasExplicitAcl = Boolean(dbMetaRow?.has_explicit_acl);
-            const ownerName = dbMetaRow?.owner_name?.trim() || username;
+            const ownerName =
+              dbMetaRow?.owner_name && dbMetaRow.owner_name.length > 0
+                ? dbMetaRow.owner_name
+                : username;
 
             if (ownerName !== username) {
               await client.query(`REVOKE ALL ON DATABASE ${quotePgIdent(stagingDbName)} FROM ${quotePgIdent(username)}`);
@@ -1333,6 +1346,15 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
     state.tables.set(tableName, { owner: state.username, columns, rows });
   }
 
+  /**
+   * Restores a `.sql.gz` backup into a clean staging database and swaps it into place atomically.
+   *
+   * Restore contract:
+   * - Restored from backup snapshot: schemas, tables, sequences, views, routines, types, extensions, data.
+   * - Preserved from the pre-restore live database (copied inside the `BEGIN ... COMMIT` swap transaction):
+   *   database owner (`datdba`), connection limit (`datconnlimit`), database ACLs (`datacl`, including
+   *   revoked owner/PUBLIC grants and `grantor` delegation chains), and DB/role runtime settings (`pg_db_role_setting`).
+   */
   async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {
     if (!isValidPgIdentifier(dbName) || !isValidPgIdentifier(username)) {
       throw new Error('Invalid PostgreSQL identifier');

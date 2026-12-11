@@ -62,11 +62,16 @@ sequenceDiagram
 - **新規 DB**: `toPgIdentifier` で厳格にサニタイズした識別子 (`^[a-z][a-z0-9_]{1,48}$`) のみを許可し、DDL パラメータを生成します。
 - **Neon風ブランチ作成**: 親 DB に接続中のアプリがあっても失敗しないよう、`CREATE DATABASE ... TEMPLATE` ではなく `pg_dump --no-owner --no-acl | psql`（ターゲットロールで実行）を採用しています。
 - **SQL コンソール**: 管理者ロールではなく、その DB 専用の隔離ロールで接続し、`SET statement_timeout = 10000` を設定して実行します。
-- **安全なバックアップ復元**: 先にバックアップの gzip 展開を検証した上で空のステージング DB へ単一トランザクションで復元・全カスタムスキーマの所有権/権限を再付与し、成功後のみ `BEGIN ... COMMIT` 単一トランザクション内で `ALLOW_CONNECTIONS = false` ＋ バックエンド終了 ＋ `pg_db_role_setting`（`search_path` 等）・DB 権限 (`datacl`、所有者の剥奪状態と `grantor` 委譲チェーンを含む)・接続上限 (`datconnlimit`) 引き継ぎ ＋ 両 `ALTER DATABASE ... RENAME` を実行してアトミックに切り替えます。これにより、バックアップ後にスキーマへ新しいテーブルを追加した状態からの復元や、切り替え途中の接続断でも元の DB 名とデータが安全に保護されます。
+- **PostgreSQL 復元契約と検証**:
+  - **バックアップ時点へ戻す対象**: スキーマ（カスタムスキーマ含む）、テーブル・シーケンス・ビュー・ルーチン・拡張機能、および全データ（空のステージング DB へ単一トランザクションで復元）。
+  - **復元直前のライブ DB から維持する対象**: 単一 `BEGIN ... COMMIT` 切り替えトランザクション内で、DB 所有者 (`datdba`)・接続上限 (`datconnlimit`)・DB レベル権限 (`datacl`、所有者の剥奪状態と `grantor` 委譲チェーンを含む)・DB/ロール単位の実行設定 (`pg_db_role_setting`, `search_path` 等) をステージング DB へ引き継いでから `ALTER DATABASE ... RENAME` でアトミックに切り替えます。これによりバックアップ後に新しいテーブルを追加した状態からの復元や、切り替え途中の接続断でも元の DB 名と権限挙動が保たれます。
+  - **実 PostgreSQL 16 契約テスト**: `PG_TEST_HOST=127.0.0.1 PG_TEST_PASSWORD=... npm run test:pg-real` により、上記復元契約全体を実サーバー上でエンドツーエンド検証できます。
 
 ---
 
 ## 5. セキュリティ設計
+
+- **運用前提・信頼境界**: 単一 VPS 上で管理プレーン (`mini-render`) が `/var/run/docker.sock` を保持し、同一ホスト上で公開 Ingress (Caddy) と共有 DB (PostgreSQL / Redis) を同居させる設計です。自分が管理・運用する信頼済みアプリのセルフホスト用途を前提としており、管理プレーン侵害やホスト障害はホスト全体に影響します（不特定第三者の任意コードを隔離ホストするマルチテナント用途には適しません）。
 
 - **暗号化保存 (Encryption at Rest)**: アプリの `.env` 値、DB/Redis パスワード、GitHub PAT、DDNS トークン、Webhook シークレットはすべて `MASTER_KEY` から `scrypt` 導出した鍵で **AES-256-GCM** 暗号化し、`v1:<iv>:<tag>:<ciphertext>` 形式で SQLite に保存します。
 - **認証**: 初回管理者登録 (`POST /api/auth/setup`) はワンタイムの `SETUP_TOKEN`（または `/data/setup-token`）を定数時間比較 (`crypto.timingSafeEqual`) で検証し、登録完了後にトークンを失効・削除します。管理者パスワードはランダムソルト付き `scrypt` + `timingSafeEqual` で検証し、セッションは `HttpOnly; SameSite=Lax` Cookie の HMAC-SHA256 JWT で管理します。

@@ -237,6 +237,36 @@ describe('postgresService (DBaaS)', () => {
     expect(
       buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: 0, aclEntries: [] }),
     ).toEqual([`ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 0`]);
+
+    // Quoted PostgreSQL role names with leading/trailing spaces must NOT be trimmed
+    expect(
+      buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', {
+        ownerName: ' lead_owner ',
+        hasExplicitAcl: true,
+        connectionLimit: -1,
+        aclEntries: [
+          {
+            grantorName: ' lead_owner ',
+            granteeName: ' lead_grantor ',
+            privilegeType: 'CONNECT',
+            isGrantable: true,
+          },
+          {
+            grantorName: ' lead_grantor ',
+            granteeName: ' lead_reader ',
+            privilegeType: 'CONNECT',
+            isGrantable: false,
+          },
+        ],
+      }),
+    ).toEqual([
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM PUBLIC`,
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM " lead_owner "`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO " lead_grantor " WITH GRANT OPTION`,
+      `SET LOCAL SESSION AUTHORIZATION ' lead_grantor '`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO " lead_reader "`,
+      `SET LOCAL SESSION AUTHORIZATION DEFAULT`,
+    ]);
   });
 
   it('stages restore in a clean empty DB, swaps atomically, and rolls back cleanly on failures', async () => {

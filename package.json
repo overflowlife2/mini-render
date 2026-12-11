@@ -13,6 +13,7 @@
     "build": "npm run build --workspace=frontend && npm run build --workspace=backend",
     "typecheck": "npm run typecheck --workspace=backend && npm run typecheck --workspace=frontend",
     "test": "npm run test --workspace=backend",
+    "test:pg-real": "npm run test:pg-real --workspace=backend",
     "start": "node backend/dist/index.js"
   },
   "engines": {
