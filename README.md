@@ -63,8 +63,8 @@ ssh -L 3000:127.0.0.1:3000 ubuntu@<OCIパブリックIP>
 サーバー上でワンタイムセットアップトークンを確認し、ローカルブラウザで `http://127.0.0.1:3000/` を開いて **ユーザー名・パスワード・セットアップトークン** を入力し、初回管理者アカウントを作成します（完了後、ファイル版のトークンは自動削除されます）。
 
 ```bash
-# .env の SETUP_TOKEN（空または未設定の場合は自動生成された ./data/setup-token）を確認
-grep -E '^SETUP_TOKEN=.+' .env 2>/dev/null || cat ./data/setup-token
+# .env の SETUP_TOKEN（空・""・未設定の場合は自動生成された ./data/setup-token）を確認
+sed -n 's/^SETUP_TOKEN=//p' .env 2>/dev/null | tr -d "\"'\r\t " | grep -m1 . || cat ./data/setup-token
 ```
 
 ### 3. OCI コンソールの VCN セキュリティリスト設定（初回登録後に公開）

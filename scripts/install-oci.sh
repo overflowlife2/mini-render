@@ -148,18 +148,20 @@ docker compose up -d --build
 
 PUBLIC_IP="$(curl -fsS --max-time 5 https://api.ipify.org || echo '<YOUR_OCI_PUBLIC_IP>')"
 
-echo ""
-echo "============================================================"
-echo "  Mini-Render is running!"
-echo "============================================================"
-echo "  1. Open an SSH tunnel BEFORE opening TCP 80/443 in OCI VCN:"
-echo "       ssh -L 3000:127.0.0.1:3000 ubuntu@${PUBLIC_IP}"
-echo "     Then open http://127.0.0.1:3000/ in your local browser."
-echo ""
-echo "  2. Retrieve the one-time Setup Token on the server:"
-echo "       grep -E '^SETUP_TOKEN=.+' ${REPO_ROOT}/.env 2>/dev/null || cat ${REPO_ROOT}/data/setup-token"
-echo ""
-echo "  3. AFTER creating the initial admin account, open Ingress Rules"
-echo "     in OCI Console -> VCN -> Security Lists for:"
-echo "       TCP 80, TCP 443, and UDP 443 from 0.0.0.0/0."
-echo "============================================================"
+cat <<EOF
+
+============================================================
+  Mini-Render is running!
+============================================================
+  1. Open an SSH tunnel BEFORE opening TCP 80/443 in OCI VCN:
+       ssh -L 3000:127.0.0.1:3000 ubuntu@${PUBLIC_IP}
+     Then open http://127.0.0.1:3000/ in your local browser.
+
+  2. Retrieve the one-time Setup Token on the server:
+       sed -n 's/^SETUP_TOKEN=//p' ${REPO_ROOT}/.env 2>/dev/null | tr -d "\"'\r\t " | grep -m1 . || cat ${REPO_ROOT}/data/setup-token
+
+  3. AFTER creating the initial admin account, open Ingress Rules
+     in OCI Console -> VCN -> Security Lists for:
+       TCP 80, TCP 443, and UDP 443 from 0.0.0.0/0.
+============================================================
+EOF
