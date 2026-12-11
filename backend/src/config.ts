@@ -48,9 +48,14 @@ const fallbackKeys = {
   jwtSecret: crypto.randomBytes(32).toString('hex'),
 };
 
-function isPlaceholder(val: string | undefined): boolean {
-  if (!val || val.trim() === '') return true;
-  return val.startsWith('change-me-');
+export function isPlaceholder(val: string | undefined): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return trimmed === '' || trimmed.startsWith('change-me-');
+}
+
+export function resolveSetupTokenValue(rawToken: string | undefined): string {
+  return isPlaceholder(rawToken) ? '' : (rawToken || '').trim();
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -85,7 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir,
     masterKey,
     jwtSecret,
-    setupToken: isPlaceholder(env.SETUP_TOKEN) ? '' : (env.SETUP_TOKEN || '').trim(),
+    setupToken: resolveSetupTokenValue(env.SETUP_TOKEN),
     dockerSocket: env.DOCKER_SOCKET || '/var/run/docker.sock',
     dockerNetwork: env.DOCKER_NETWORK || 'mini-render-net',
     buildConcurrency: Math.max(1, Number(env.BUILD_CONCURRENCY || 1)),

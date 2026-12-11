@@ -158,7 +158,7 @@ cat <<EOF
      Then open http://127.0.0.1:3000/ in your local browser.
 
   2. Retrieve the one-time Setup Token on the server:
-       docker compose -f ${REPO_ROOT}/docker-compose.yml exec -T mini-render node -e 'const fs=require("fs");const v=(process.env.SETUP_TOKEN||"").trim();console.log(v&&!v.startsWith("change-me-")?v:fs.readFileSync("/data/setup-token","utf8").trim())'
+       docker compose -f ${REPO_ROOT}/docker-compose.yml exec -T mini-render node backend/dist/printSetupToken.js
 
   3. AFTER creating the initial admin account, open Ingress Rules
      in OCI Console -> VCN -> Security Lists for:

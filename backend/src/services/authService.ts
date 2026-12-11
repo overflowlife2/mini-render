@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SqliteDb } from '../db/sqlite';
+import { resolveSetupTokenValue } from '../config';
 import { hashPassword, signJwt, verifyJwt, verifyPassword, type JwtPayload } from '../utils/crypto';
 
 export interface UserInfo {
@@ -48,7 +49,7 @@ export class AuthService {
       return;
     }
 
-    const envToken = options.setupToken?.trim();
+    const envToken = resolveSetupTokenValue(options.setupToken);
     if (envToken) {
       this.activeSetupToken = envToken;
       this.setupTokenSource = 'env';

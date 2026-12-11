@@ -5,7 +5,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createMiniRenderApp, type MiniRenderContext } from '../app';
-import type { AppConfig } from '../config';
+import { loadConfig, type AppConfig } from '../config';
+import { getActiveSetupTokenForDisplay } from '../printSetupToken';
 
 describe('API end-to-end integration', () => {
   let ctx: MiniRenderContext;
@@ -315,6 +316,59 @@ describe('API end-to-end integration', () => {
       envCase.testCtx.shutdown();
       await new Promise<void>((resolve) => envCase.srv.close(() => resolve()));
       fs.rmSync(envCase.dataDir, { recursive: true, force: true });
+    }
+    // Case C: Shared SETUP_TOKEN resolution matches between loadConfig()/AuthService and printSetupToken CLI
+    const edgeValues = [
+      { raw: '  change-me-foo  ', expectSource: 'file' as const },
+      { raw: '   ', expectSource: 'file' as const },
+      { raw: '', expectSource: 'file' as const },
+      { raw: '  my token with spaces  ', expectSource: 'env' as const, expected: 'my token with spaces' },
+    ];
+
+    for (const edge of edgeValues) {
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-tok-sync-'));
+      const envObj: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_ENV: 'production',
+        DATA_DIR: dataDir,
+        MASTER_KEY: 'sync-master-key-32-characters!!!!',
+        JWT_SECRET: 'sync-jwt-secret-32-characters!!!!',
+        SETUP_TOKEN: edge.raw,
+        DEMO_MODE: 'false',
+      };
+      const cfg = loadConfig(envObj);
+      const testCtx = await createMiniRenderApp(cfg, {
+        dockerDriver: ctx.dockerService,
+        caddyFetcher: async () => ({ ok: true, status: 200, text: async () => '' }),
+        ddnsFetcher: async () => ({ ok: true, status: 200, text: async () => '203.0.113.42' }),
+      });
+      let srv!: ReturnType<MiniRenderContext['app']['listen']>;
+      await new Promise<void>((resolve) => {
+        srv = testCtx.app.listen(0, '127.0.0.1', () => resolve());
+      });
+      try {
+        const displayed = getActiveSetupTokenForDisplay(envObj);
+        expect(displayed.source).toBe(edge.expectSource);
+        if (edge.expected) {
+          expect(displayed.token).toBe(edge.expected);
+        }
+
+        const addr = srv.address() as AddressInfo;
+        const setupRes = await fetch(`http://127.0.0.1:${addr.port}/api/auth/setup`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            username: 'mitsuo',
+            password: 'password1234',
+            setupToken: displayed.token,
+          }),
+        });
+        expect(setupRes.status).toBe(201);
+      } finally {
+        testCtx.shutdown();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
     }
   });
 });
