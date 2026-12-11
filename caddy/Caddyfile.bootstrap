@@ -1,0 +1,12 @@
+{
+	admin 0.0.0.0:2019
+}
+
+:80 {
+	handle /health {
+		respond "ok" 200
+	}
+	handle {
+		reverse_proxy mini-render:3000
+	}
+}

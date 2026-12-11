@@ -1,0 +1,117 @@
+name: mini-render
+
+services:
+  mini-render:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mini-render
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+      # To expose the admin UI directly before DNS is configured, temporarily bind "3000:3000"
+    environment:
+      PORT: "3000"
+      NODE_ENV: "production"
+      DATA_DIR: "/data"
+      MASTER_KEY: "${MASTER_KEY}"
+      JWT_SECRET: "${JWT_SECRET}"
+      DOCKER_SOCKET: "/var/run/docker.sock"
+      DOCKER_NETWORK: "mini-render-net"
+      BUILD_CONCURRENCY: "${BUILD_CONCURRENCY:-1}"
+      CADDY_ADMIN_URL: "http://caddy:2019"
+      PG_ADMIN_HOST: "postgres"
+      PG_ADMIN_PORT: "5432"
+      PG_ADMIN_USER: "postgres"
+      PG_ADMIN_PASSWORD: "${PG_ADMIN_PASSWORD}"
+      PG_EXTERNAL_HOST: "${PG_EXTERNAL_HOST:-}"
+      PG_EXTERNAL_PORT: "${PG_EXTERNAL_PORT:-5432}"
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: "${REDIS_PASSWORD}"
+      DEMO_MODE: "${DEMO_MODE:-false}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+    labels:
+      mini-render.system: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - mini-render-net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: mini-render-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile.bootstrap:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    labels:
+      mini-render.system: "true"
+    networks:
+      - mini-render-net
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: mini-render-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "postgres"
+      POSTGRES_PASSWORD: "${PG_ADMIN_PASSWORD}"
+      POSTGRES_DB: "postgres"
+    # Uncomment only if you explicitly want external DB clients without SSH tunnel:
+    # ports:
+    #   - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      mini-render.system: "true"
+    networks:
+      - mini-render-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: mini-render-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD}"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      mini-render.system: "true"
+    networks:
+      - mini-render-net
+
+networks:
+  mini-render-net:
+    name: mini-render-net
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pg_data:
+  redis_data:

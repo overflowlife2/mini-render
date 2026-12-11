@@ -1,0 +1,11 @@
+# Override to build Caddy with Cloudflare & DuckDNS DNS-01 plugins for Wildcard SSL (*.example.com)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dns01.yml up -d --build
+services:
+  caddy:
+    build:
+      context: ./caddy
+      dockerfile: Dockerfile.dns01
+    image: mini-render-caddy-dns01:latest
+    environment:
+      CF_API_TOKEN: "${CF_API_TOKEN:-}"
+      DUCKDNS_API_TOKEN: "${DUCKDNS_API_TOKEN:-}"
