@@ -141,4 +141,24 @@ describe('caddyService', () => {
 
     db.close();
   });
+
+  it('retries initial Caddy sync while Unix socket is warming up', async () => {
+    const db = openDatabase(':memory:');
+    const settings = new SettingsService(db, 'test-master');
+    const docker = new MockDockerDriver();
+
+    let attempts = 0;
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => {
+      attempts++;
+      if (attempts < 3) {
+        throw new Error('connect ENOENT /var/run/caddy/admin.sock');
+      }
+      return { ok: true, status: 200, text: async () => '' };
+    });
+
+    const status = await caddy.syncWithRetry(5, 5);
+    expect(attempts).toBe(3);
+    expect(status.lastSyncStatus).toBe('ok');
+    db.close();
+  });
 });

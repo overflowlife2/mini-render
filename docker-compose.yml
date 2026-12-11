@@ -37,6 +37,8 @@ services:
     labels:
       mini-render.system: "true"
     depends_on:
+      caddy:
+        condition: service_started
       postgres:
         condition: service_healthy
       redis:

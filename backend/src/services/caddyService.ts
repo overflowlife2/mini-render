@@ -489,6 +489,15 @@ export class CaddyService {
     return this.lastStatus;
   }
 
+  async syncWithRetry(maxAttempts = 10, delayMs = 1000): Promise<CaddySyncStatus> {
+    let status = await this.sync();
+    for (let attempt = 2; attempt <= maxAttempts && status.lastSyncStatus === 'offline'; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      status = await this.sync();
+    }
+    return status;
+  }
+
   getStatus(): CaddySyncStatus {
     return { ...this.lastStatus };
   }
