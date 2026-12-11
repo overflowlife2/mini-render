@@ -103,4 +103,35 @@ describe('caddyService', () => {
       db.close();
     }
   });
+
+  it('preserves HTTP fallback to control panel when base_domain is empty for initial setup', async () => {
+    const db = openDatabase(':memory:');
+    const settings = new SettingsService(db, 'test-master');
+    const docker = new MockDockerDriver();
+
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+    }));
+
+    const { config, routes } = await caddy.generateConfig();
+    const serverCfg = (config.apps as Record<string, any>).http.servers.mini_render_ingress;
+    expect(serverCfg.listen).toEqual([':80']);
+    expect(serverCfg.automatic_https).toEqual({ disable: true });
+    expect(serverCfg.routes).toHaveLength(2); // /health + fallback panel proxy
+    expect(serverCfg.routes[0].match[0].path).toEqual(['/health']);
+    expect(serverCfg.routes[1].match).toBeUndefined();
+    expect(serverCfg.routes[1].handle[1].upstreams[0].dial).toBe('mini-render:3000');
+    expect(routes[0].hosts).toEqual(['*']);
+
+    // Once base_domain is set, catch-all fallback is replaced by host-matched HTTPS route
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org', panel_subdomain: 'panel' });
+    const configured = await caddy.generateConfig();
+    const configuredServer = (configured.config.apps as Record<string, any>).http.servers.mini_render_ingress;
+    expect(configuredServer.listen).toEqual([':80', ':443']);
+    expect(configuredServer.routes.some((r: Record<string, unknown>) => r.match === undefined)).toBe(false);
+
+    db.close();
+  });
 });

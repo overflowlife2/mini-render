@@ -224,15 +224,40 @@ export function buildCaddyConfig(input: CaddyConfigInput): Record<string, unknow
     addProxyRoute(disc.hosts, disc.dial);
   }
 
-  // Always keep a local :80 health route and fallback to panel when no host matches
+  // Always keep a local :80 health route
   routes.push({
     match: [{ path: ['/health'] }],
     handle: [{ handler: 'static_response', status_code: 200, body: 'ok' }],
     terminal: true,
   });
 
+  // Before base_domain / panel_subdomain is configured, keep public-IP HTTP access to initial setup
+  const cleanPanelHosts = input.panelHosts.map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (cleanPanelHosts.length === 0 && input.panelDial) {
+    routes.push({
+      handle: [
+        {
+          handler: 'headers',
+          response: {
+            set: {
+              'X-Content-Type-Options': ['nosniff'],
+              'X-Frame-Options': ['SAMEORIGIN'],
+              'Referrer-Policy': ['strict-origin-when-cross-origin'],
+            },
+          },
+        },
+        {
+          handler: 'reverse_proxy',
+          upstreams: [{ dial: input.panelDial }],
+        },
+      ],
+      terminal: true,
+    });
+  }
+
   const allHosts = Array.from(allHostsSet);
-  const listenPorts = input.tlsMode === 'disabled' ? [':80'] : [':80', ':443'];
+  const disableHttps = input.tlsMode === 'disabled' || allHosts.length === 0;
+  const listenPorts = disableHttps ? [':80'] : [':80', ':443'];
 
   const config: Record<string, unknown> = {
     admin: {
@@ -244,7 +269,7 @@ export function buildCaddyConfig(input: CaddyConfigInput): Record<string, unknow
           mini_render_ingress: {
             listen: listenPorts,
             routes,
-            ...(input.tlsMode === 'disabled'
+            ...(disableHttps
               ? { automatic_https: { disable: true } }
               : {}),
           },
@@ -303,6 +328,13 @@ export class CaddyService {
         dial: 'mini-render:3000',
         sourceType: 'panel',
         label: 'Mini-Render Control Panel',
+      });
+    } else {
+      routesSummary.push({
+        hosts: ['*'],
+        dial: 'mini-render:3000',
+        sourceType: 'panel',
+        label: 'Mini-Render Control Panel (Bootstrap HTTP)',
       });
     }
 
