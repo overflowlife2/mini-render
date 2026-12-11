@@ -247,7 +247,9 @@ export class DeployService {
       this.db
         .prepare('UPDATE apps SET status = ?, updated_at = ? WHERE id = ?')
         .run('running', new Date().toISOString(), appId);
-      await this.caddyService.sync();
+      if (app.serviceType === 'web') {
+        await this.caddyService.sync();
+      }
       return this.appService.getApp(appId)!;
     }
     return this.startApp(appId);

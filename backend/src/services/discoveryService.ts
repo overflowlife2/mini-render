@@ -82,6 +82,7 @@ export class DiscoveryService {
             exposed: number;
             subdomain: string;
             custom_domains: string;
+            managed_by_app_id: string;
           }
         | undefined;
 
@@ -96,6 +97,7 @@ export class DiscoveryService {
                 exposed: number;
                 subdomain: string;
                 custom_domains: string;
+                managed_by_app_id: string;
               }
             | undefined)
         : undefined;
@@ -135,8 +137,11 @@ export class DiscoveryService {
         }
       }
 
+      const isAdopted = Boolean(existing?.managed_by_app_id);
       let exposed = prev ? prev.exposed === 1 : false;
-      if (labelEnable === 'true') {
+      if (isAdopted) {
+        exposed = false;
+      } else if (labelEnable === 'true') {
         exposed = true;
       } else if (labelEnable === 'false') {
         exposed = false;

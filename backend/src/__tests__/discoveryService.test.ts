@@ -48,6 +48,16 @@ describe('discoveryService', () => {
     const inspected = await docker.inspectContainer(hatena.containerId);
     expect(inspected?.networks).toContain('mini-render-net');
 
+    // Adopted container with mini-render.enable=true must stay unexposed across scans
+    db.prepare('UPDATE discovered_containers SET managed_by_app_id = ?, exposed = 0 WHERE container_id = ?').run(
+      'adopted-app-id',
+      podtube.containerId,
+    );
+    const afterAdopt = await discovery.scanAndReconcile();
+    const adoptedPodtube = afterAdopt.find((i) => i.containerId === podtube.containerId)!;
+    expect(adoptedPodtube.managedByAppId).toBe('adopted-app-id');
+    expect(adoptedPodtube.exposed).toBe(false);
+
     db.close();
   });
 });
