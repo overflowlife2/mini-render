@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../config';
 import {
   decrypt,
   encrypt,
@@ -50,5 +51,31 @@ describe('crypto utils', () => {
     expect(verifyGithubSignature(body, sig, secret)).toBe(true);
     expect(verifyGithubSignature(body, 'sha256=deadbeef', secret)).toBe(false);
     expect(verifyGithubSignature(body, undefined, secret)).toBe(false);
+  });
+
+  it('scopes trimmed change-me- placeholder handling to SETUP_TOKEN so existing MASTER_KEY/JWT_SECRET remain intact', () => {
+    const legacyKey = ' change-me-legacy-encrypted-key';
+    const legacyJwt = ' change-me-legacy-jwt-secret';
+    const ciphertext = encrypt('db-password-123', legacyKey);
+
+    const cfg = loadConfig({
+      NODE_ENV: 'production',
+      MASTER_KEY: legacyKey,
+      JWT_SECRET: legacyJwt,
+      SETUP_TOKEN: ' change-me-setup-placeholder',
+    });
+
+    expect(cfg.masterKey).toBe(legacyKey);
+    expect(cfg.jwtSecret).toBe(legacyJwt);
+    expect(decrypt(ciphertext, cfg.masterKey)).toBe('db-password-123');
+    expect(cfg.setupToken).toBe('');
+
+    const placeholderCfg = loadConfig({
+      NODE_ENV: 'production',
+      MASTER_KEY: 'change-me-placeholder',
+      JWT_SECRET: 'change-me-placeholder',
+    });
+    expect(placeholderCfg.masterKey).not.toBe('change-me-placeholder');
+    expect(placeholderCfg.jwtSecret).not.toBe('change-me-placeholder');
   });
 });
