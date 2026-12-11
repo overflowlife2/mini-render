@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
-import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Client, type QueryResult } from 'pg';
 import type { SqliteDb } from '../db/sqlite';
@@ -237,7 +237,10 @@ ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON FUNCTIO
 export class RealPostgresAdminDriver implements IPostgresAdminDriver {
   readonly isMock = false;
 
-  constructor(private readonly adminCfg: PgConnectionConfig) {}
+  constructor(
+    private readonly adminCfg: PgConnectionConfig,
+    private readonly spawnFn: typeof spawn = spawn,
+  ) {}
 
   private async withAdminClient<T>(database: string, fn: (client: Client) => Promise<T>): Promise<T> {
     const client = new Client({
@@ -326,84 +329,51 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       extensions: opts.extensions,
     });
 
-    // Pipe pg_dump --no-owner --no-acl from source into target in a single transaction,
-    // then restore ownership/privileges to targetUsername before commit
-    const ownershipSql = `\n${buildRestoreOwnershipSql(opts.targetUsername)}\n`;
-    await new Promise<void>((resolve, reject) => {
-      const dump = spawn(
-        'pg_dump',
-        [
-          '-h',
-          this.adminCfg.host,
-          '-p',
-          String(this.adminCfg.port),
-          '-U',
-          this.adminCfg.user,
-          '--no-owner',
-          '--no-acl',
-          opts.sourceDbName,
-        ],
-        { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
-      );
+    // Two-phase staging: complete pg_dump to temp file first so a mid-dump crash
+    // never sends premature EOF to `psql --single-transaction` and commits partial data.
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-pg-clone-'));
+    const tempSqlPath = path.join(tempDir, 'clone.sql');
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const dump = this.spawnFn(
+          'pg_dump',
+          [
+            '-h',
+            this.adminCfg.host,
+            '-p',
+            String(this.adminCfg.port),
+            '-U',
+            this.adminCfg.user,
+            '--no-owner',
+            '--no-acl',
+            opts.sourceDbName,
+          ],
+          { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
+        );
 
-      const restore = spawn(
-        'psql',
-        buildRestorePsqlArgs(this.adminCfg, opts.targetDbName),
-        { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
-      );
-
-      let errOut = '';
-      dump.stderr.on('data', (c) => {
-        errOut += c.toString();
-      });
-      restore.stderr.on('data', (c) => {
-        errOut += c.toString();
-      });
-
-      const combinedStream = Readable.from(
-        (async function* () {
-          for await (const chunk of dump.stdout) {
-            yield chunk;
-          }
-          yield Buffer.from(ownershipSql, 'utf8');
-        })(),
-      );
-
-      let pipeErr: unknown = null;
-      const pipePromise = pipeline(combinedStream, restore.stdin).catch((err) => {
-        pipeErr = err;
-      });
-
-      let dumpCode = -1;
-      let restoreCode = -1;
-      let finished = 0;
-
-      const checkDone = () => {
-        finished++;
-        if (finished < 2) return;
-        pipePromise.then(() => {
-          if (dumpCode === 0 && restoreCode === 0 && !pipeErr) {
-            resolve();
-          } else {
-            const extra = pipeErr instanceof Error ? ` (${pipeErr.message})` : '';
-            reject(
-              new Error(`Database clone failed (pg_dump=${dumpCode}, psql=${restoreCode}): ${errOut}${extra}`),
-            );
-          }
+        let errOut = '';
+        dump.stderr.on('data', (c) => {
+          errOut += c.toString();
         });
-      };
 
-      dump.on('error', reject);
-      restore.on('error', reject);
-      dump.on('close', (code) => {
-        dumpCode = code ?? 1;
-        checkDone();
+        const out = fs.createWriteStream(tempSqlPath);
+        const pipePromise = pipeline(dump.stdout, out);
+        const exitPromise = new Promise<void>((resExit, rejExit) => {
+          dump.on('error', rejExit);
+          dump.on('close', (code) => {
+            if (code === 0) resExit();
+            else rejExit(new Error(`pg_dump exited with code ${code}: ${errOut}`));
+          });
+        });
+
+        Promise.all([pipePromise, exitPromise]).then(() => resolve()).catch(reject);
       });
-      restore.on('close', (code) => {
-        restoreCode = code ?? 1;
-        checkDone();
-      });
-    });
+
+      fs.appendFileSync(tempSqlPath, `\n${buildRestoreOwnershipSql(opts.targetUsername)}\n`, 'utf8');
+      await this.runPsqlFile(opts.targetDbName, tempSqlPath);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 
   async dropDatabaseAndRole(dbName: string, username: string): Promise<void> {
@@ -577,14 +547,29 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       throw new Error(`Backup file not found: ${inputGzPath}`);
     }
 
-    const ownershipSql = `\n${buildRestoreOwnershipSql(username)}\n`;
+    // Stage & verify full gzip decompression to a temporary SQL file BEFORE launching psql,
+    // so a truncated/corrupt gzip archive never triggers a partial transaction commit.
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-pg-restore-'));
+    const tempSqlPath = path.join(tempDir, 'restore.sql');
+    try {
+      await pipeline(
+        fs.createReadStream(inputGzPath),
+        zlib.createGunzip(),
+        fs.createWriteStream(tempSqlPath),
+      );
 
+      fs.appendFileSync(tempSqlPath, `\n${buildRestoreOwnershipSql(username)}\n`, 'utf8');
+      await this.runPsqlFile(dbName, tempSqlPath);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  private async runPsqlFile(dbName: string, sqlFilePath: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const gunzip = zlib.createGunzip();
-      const input = fs.createReadStream(inputGzPath);
-      const psql = spawn(
+      const psql = this.spawnFn(
         'psql',
-        buildRestorePsqlArgs(this.adminCfg, dbName),
+        [...buildRestorePsqlArgs(this.adminCfg, dbName), '-f', sqlFilePath],
         { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
       );
 
@@ -592,39 +577,11 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       psql.stderr.on('data', (c) => {
         stderr += c.toString();
       });
-
-      input.on('error', (err) => {
-        gunzip.destroy(err);
+      psql.on('error', reject);
+      psql.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`psql restore exited with code ${code}: ${stderr}`));
       });
-
-      const decompressed = input.pipe(gunzip);
-      const combinedStream = Readable.from(
-        (async function* () {
-          for await (const chunk of decompressed) {
-            yield chunk;
-          }
-          yield Buffer.from(ownershipSql, 'utf8');
-        })(),
-      );
-
-      let pipeErr: unknown = null;
-      const pipePromise = pipeline(combinedStream, psql.stdin).catch((err) => {
-        pipeErr = err;
-      });
-      const exitPromise = new Promise<void>((resExit, rejExit) => {
-        psql.on('error', rejExit);
-        psql.on('close', (code) => {
-          if (code === 0) resExit();
-          else rejExit(new Error(`psql restore exited with code ${code}: ${stderr}`));
-        });
-      });
-
-      Promise.all([pipePromise, exitPromise])
-        .then(() => {
-          if (pipeErr) reject(pipeErr);
-          else resolve();
-        })
-        .catch(reject);
     });
   }
 }

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../db/sqlite';
 import { SettingsService } from '../services/settingsService';
@@ -14,6 +16,7 @@ import {
   buildRestorePsqlArgs,
   MockPostgresAdminDriver,
   PostgresService,
+  RealPostgresAdminDriver,
 } from '../services/postgresService';
 
 describe('postgresService (DBaaS)', () => {
@@ -128,5 +131,56 @@ describe('postgresService (DBaaS)', () => {
     expect(() =>
       buildRestorePsqlArgs({ host: 'postgres', port: 5432, user: 'postgres', password: 'pw' }, 'bad db!'),
     ).toThrow();
+  });
+
+  it('rejects truncated gzip backups before invoking psql, and stages complete sql + ownership on valid restore', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-real-restore-'));
+    const validSql = 'DROP TABLE IF EXISTS demo;\nCREATE TABLE demo (id int);\nINSERT INTO demo VALUES (1);\n';
+    const validGz = zlib.gzipSync(Buffer.from(validSql, 'utf8'));
+
+    const truncatedPath = path.join(tmpDir, 'truncated.sql.gz');
+    fs.writeFileSync(truncatedPath, validGz.subarray(0, validGz.length - 8));
+
+    const validPath = path.join(tmpDir, 'valid.sql.gz');
+    fs.writeFileSync(validPath, validGz);
+
+    const spawnCalls: Array<{ cmd: string; args: string[]; stagedSql: string }> = [];
+    const fakeSpawn = ((cmd: string, args: string[]) => {
+      const fIdx = args.indexOf('-f');
+      const stagedSql = fIdx >= 0 ? fs.readFileSync(args[fIdx + 1], 'utf8') : '';
+      spawnCalls.push({ cmd, args, stagedSql });
+
+      const proc = new EventEmitter() as EventEmitter & {
+        stderr: PassThrough;
+        stdout: PassThrough;
+      };
+      proc.stderr = new PassThrough();
+      proc.stdout = new PassThrough();
+      setImmediate(() => proc.emit('close', 0));
+      return proc;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const driver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      fakeSpawn,
+    );
+
+    // 1. Truncated gzip MUST fail decompression before psql is ever spawned
+    await expect(driver.restoreFromFile('mr_app', 'mr_app_u', truncatedPath)).rejects.toThrow(
+      /unexpected end of file/i,
+    );
+    expect(spawnCalls).toHaveLength(0);
+
+    // 2. Valid gzip stages full SQL + ownership SQL and passes -f to single-transaction psql
+    await driver.restoreFromFile('mr_app', 'mr_app_u', validPath);
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0].cmd).toBe('psql');
+    expect(spawnCalls[0].args).toContain('--single-transaction');
+    expect(spawnCalls[0].args).toContain('ON_ERROR_STOP=1');
+    expect(spawnCalls[0].args).toContain('-f');
+    expect(spawnCalls[0].stagedSql).toContain('INSERT INTO demo VALUES (1);');
+    expect(spawnCalls[0].stagedSql).toContain('ALTER TABLE');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
