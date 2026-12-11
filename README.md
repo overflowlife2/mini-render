@@ -26,17 +26,17 @@
 
 ```mermaid
 flowchart LR
-  User["ブラウザ / GitHub Webhook / Bot Client"] -->|HTTPS 443 / HTTP 80| Caddy["Caddy 2 (Auto TLS)"]
-  Caddy -->|panel.domain| Panel["Mini-Render Control Plane (:3000)"]
-  Caddy -->|app1.domain| App1["Managed Web App 1"]
-  Caddy -->|discovered.domain| Disc["既存 Docker コンテナ"]
-  Panel -->|Admin API (Unix Socket 0600)| Caddy
-  Panel -->|Docker Socket| Docker["Docker Engine (ARM64/AMD64)"]
-  Panel -->|Metadata + AES-256-GCM| SQLite["node:sqlite (/data/mini-render.sqlite)"]
-  App1 -->|mini-render-net| PG["PostgreSQL 16 (共有インスタンス・DB/ロール分離)"]
-  App1 -->|mini-render-net| Redis["Redis 7 (ACLネームスペース分離)"]
-  Panel -->|Provision / Branch / SQL / Backup| PG
-  Panel -->|ACL SetUser| Redis
+  User["ブラウザ / GitHub Webhook / Bot Client"] -->|"HTTPS 443 / HTTP 80"| Caddy["Caddy 2 (Auto TLS)"]
+  Caddy -->|"panel.domain"| Panel["Mini-Render Control Plane (:3000)"]
+  Caddy -->|"app1.domain"| App1["Managed Web App 1"]
+  Caddy -->|"discovered.domain"| Disc["既存 Docker コンテナ"]
+  Panel -->|"Admin API (Unix Socket 0600)"| Caddy
+  Panel -->|"Docker Socket"| Docker["Docker Engine (ARM64/AMD64)"]
+  Panel -->|"Metadata + AES-256-GCM"| SQLite["node:sqlite (/data/mini-render.sqlite)"]
+  App1 -->|"mini-render-net"| PG["PostgreSQL 16 (共有インスタンス・DB/ロール分離)"]
+  App1 -->|"mini-render-net"| Redis["Redis 7 (ACLネームスペース分離)"]
+  Panel -->|"Provision / Branch / SQL / Backup"| PG
+  Panel -->|"ACL SetUser"| Redis
 ```
 
 ---
