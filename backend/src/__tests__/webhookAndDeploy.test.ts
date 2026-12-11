@@ -1,0 +1,87 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { openDatabase } from '../db/sqlite';
+import { SettingsService } from '../services/settingsService';
+import { MockDockerDriver } from '../services/dockerService';
+import { CaddyService } from '../services/caddyService';
+import { AppService } from '../services/appService';
+import { DeployService } from '../services/deployService';
+
+describe('webhookAndDeploy', () => {
+  it('triggers deployment on valid GitHub webhook, supports env recreate and rollback', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-deploy-test-'));
+    const db = openDatabase(':memory:');
+    const masterKey = 'deploy-test-master-key';
+
+    const settings = new SettingsService(db, masterKey);
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org' });
+    const docker = new MockDockerDriver();
+    const caddy = new CaddyService(db, settings, docker, 'http://caddy:2019', async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+    }));
+    const appService = new AppService(db, masterKey, docker, caddy);
+    const deployService = new DeployService(
+      db,
+      appService,
+      docker,
+      caddy,
+      settings,
+      tmpDir,
+      'mini-render-net',
+      1,
+      true,
+    );
+
+    const app = appService.createApp({
+      name: 'Stock-Price-API',
+      repoUrl: 'https://github.com/Mitsuo/Stock-Price-API.git',
+      branch: 'main',
+      port: 8000,
+    });
+    const secret = appService.getWebhookSecret(app.id);
+
+    const payload = {
+      ref: 'refs/heads/main',
+      repository: {
+        html_url: 'https://github.com/mitsuo/stock-price-api',
+      },
+      head_commit: {
+        id: '1234567890abcdef1234567890abcdef12345678',
+        message: 'feat: add Nikkei 225 endpoint',
+      },
+    };
+    const rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
+    const badResult = await deployService.handleGithubWebhook(rawBody, 'sha256=0000', 'push', payload);
+    expect(badResult.status).toBe('unauthorized');
+
+    const validSig = 'sha256=' + crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const okResult = await deployService.handleGithubWebhook(rawBody, validSig, 'push', payload);
+    expect(okResult.status).toBe('ok');
+    expect(okResult.deploymentIds).toHaveLength(1);
+
+    await deployService.waitForAppQueue(app.id);
+    const firstDeploy = deployService.getDeployment(okResult.deploymentIds[0])!;
+    expect(firstDeploy.status).toBe('succeeded');
+    expect(firstDeploy.imageTag).toContain('mini-render/stock-price-api:');
+
+    // Update .env and recreate without rebuild
+    appService.upsertEnvVar(app.id, 'API_TOKEN', 'secret-val', true);
+    const envDep = await deployService.recreateWithCurrentEnv(app.id);
+    await deployService.waitForAppQueue(app.id);
+    expect(deployService.getDeployment(envDep.id)?.status).toBe('succeeded');
+
+    // Rollback to first deployment
+    const rollbackDep = await deployService.rollback(app.id, firstDeploy.id);
+    await deployService.waitForAppQueue(app.id);
+    expect(deployService.getDeployment(rollbackDep.id)?.status).toBe('succeeded');
+    expect(appService.getApp(app.id)?.currentImageTag).toBe(firstDeploy.imageTag);
+
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
