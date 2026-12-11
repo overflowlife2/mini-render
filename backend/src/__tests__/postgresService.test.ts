@@ -12,6 +12,7 @@ import { CaddyService } from '../services/caddyService';
 import { AppService } from '../services/appService';
 import { DeployService } from '../services/deployService';
 import {
+  buildCopyDbMetadataSql,
   buildCopyDbRoleSettingsSql,
   buildRestoreOwnershipSql,
   buildRestorePsqlArgs,
@@ -168,6 +169,29 @@ describe('postgresService (DBaaS)', () => {
       `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "app"."env" TO 'prod=1'`,
       `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "search_path" TO ''`,
     ]);
+
+    expect(
+      buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', {
+        connectionLimit: 7,
+        aclEntries: [
+          { granteeName: 'readonly_role', privilegeType: 'CONNECT', isGrantable: false },
+          { granteeName: 'readonly_role', privilegeType: 'CONNECT', isGrantable: false },
+          { granteeName: 'analytics_role', privilegeType: 'CONNECT', isGrantable: true },
+          { granteeName: null, privilegeType: 'TEMPORARY', isGrantable: false },
+        ],
+      }),
+    ).toEqual([
+      `ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 7`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "readonly_role"`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "analytics_role" WITH GRANT OPTION`,
+      `GRANT TEMPORARY ON DATABASE "mr_kakeibo_rst_12345678" TO PUBLIC`,
+    ]);
+    expect(buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: -1, aclEntries: [] })).toEqual(
+      [],
+    );
+    expect(buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: 0, aclEntries: [] })).toEqual(
+      [`ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 0`],
+    );
   });
 
   it('stages restore in a clean empty DB, swaps atomically, and rolls back cleanly on failures', async () => {
@@ -202,6 +226,21 @@ describe('postgresService (DBaaS)', () => {
               rows: [
                 { role_name: 'mr_app_u', set_config: ['search_path=app_data, public'] },
                 { role_name: null, set_config: ['timezone=Asia/Tokyo'] },
+              ],
+              rowCount: 2,
+            };
+          }
+          if (sql.includes('SELECT datconnlimit FROM pg_database')) {
+            return {
+              rows: [{ datconnlimit: 7 }],
+              rowCount: 1,
+            };
+          }
+          if (sql.includes('aclexplode(')) {
+            return {
+              rows: [
+                { grantee_name: 'readonly_role', privilege_type: 'CONNECT', is_grantable: false },
+                { grantee_name: 'mr_app_u', privilege_type: 'CONNECT', is_grantable: false },
               ],
               rowCount: 2,
             };
@@ -302,10 +341,20 @@ describe('postgresService (DBaaS)', () => {
     const copyDbSettingIdx = sqlLog.findIndex((s) =>
       s.includes(`ALTER DATABASE "${targetDbArg}" SET "timezone" TO 'Asia/Tokyo'`),
     );
+    const copyConnLimitIdx = sqlLog.findIndex((s) =>
+      s.includes(`ALTER DATABASE "${targetDbArg}" WITH CONNECTION LIMIT 7`),
+    );
+    const copyReadonlyGrantIdx = sqlLog.findIndex((s) =>
+      s.includes(`GRANT CONNECT ON DATABASE "${targetDbArg}" TO "readonly_role"`),
+    );
     expect(copyRoleSettingIdx).toBeGreaterThan(disallowIdx);
     expect(copyDbSettingIdx).toBeGreaterThan(disallowIdx);
+    expect(copyConnLimitIdx).toBeGreaterThan(disallowIdx);
+    expect(copyReadonlyGrantIdx).toBeGreaterThan(disallowIdx);
     expect(renameOldIdx).toBeGreaterThan(copyRoleSettingIdx);
     expect(renameOldIdx).toBeGreaterThan(copyDbSettingIdx);
+    expect(renameOldIdx).toBeGreaterThan(copyConnLimitIdx);
+    expect(renameOldIdx).toBeGreaterThan(copyReadonlyGrantIdx);
     expect(renameStagingIdx).toBeGreaterThan(renameOldIdx);
     expect(commitIdx).toBeGreaterThan(renameStagingIdx);
     expect(dropOldIdx).toBeGreaterThan(commitIdx);

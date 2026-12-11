@@ -147,6 +147,55 @@ export interface DbRoleSettingRow {
   setConfig: string[] | null;
 }
 
+export interface DbAclEntry {
+  granteeName: string | null;
+  privilegeType: string;
+  isGrantable: boolean;
+}
+
+export interface DbMetadataCopyInput {
+  connectionLimit: number | null;
+  aclEntries: DbAclEntry[];
+}
+
+const ALLOWED_DB_PRIVILEGES = new Set(['CONNECT', 'CREATE', 'TEMPORARY']);
+
+export function buildCopyDbMetadataSql(targetDbName: string, meta: DbMetadataCopyInput): string[] {
+  if (!isValidPgIdentifier(targetDbName)) {
+    throw new Error(`Invalid PostgreSQL database identifier: "${targetDbName}"`);
+  }
+  const quotedDb = quotePgIdent(targetDbName);
+  const stmts: string[] = [];
+  const seen = new Set<string>();
+
+  if (
+    typeof meta.connectionLimit === 'number' &&
+    Number.isInteger(meta.connectionLimit) &&
+    meta.connectionLimit >= 0
+  ) {
+    stmts.push(`ALTER DATABASE ${quotedDb} WITH CONNECTION LIMIT ${meta.connectionLimit}`);
+  }
+
+  for (const entry of meta.aclEntries) {
+    const priv = entry.privilegeType.trim().toUpperCase();
+    if (!ALLOWED_DB_PRIVILEGES.has(priv)) continue;
+
+    const stmt =
+      entry.granteeName === null
+        ? `GRANT ${priv} ON DATABASE ${quotedDb} TO PUBLIC`
+        : `GRANT ${priv} ON DATABASE ${quotedDb} TO ${quotePgDoubleIdent(entry.granteeName)}${
+            entry.isGrantable ? ' WITH GRANT OPTION' : ''
+          }`;
+
+    if (!seen.has(stmt)) {
+      seen.add(stmt);
+      stmts.push(stmt);
+    }
+  }
+
+  return stmts;
+}
+
 const GUC_LIST_QUOTE_PARAMS = new Set([
   'local_preload_libraries',
   'output_plugin_libraries',
@@ -825,6 +874,46 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
               setConfig: Array.isArray(row.set_config) ? row.set_config.map(String) : null,
             }));
             for (const stmt of buildCopyDbRoleSettingsSql(stagingDbName, settingRows)) {
+              await client.query(stmt);
+            }
+
+            // Preserve DB connection limit (datconnlimit) and database-level ACLs (datacl) before swap
+            const dbMetaRes = await client.query(
+              'SELECT datconnlimit FROM pg_database WHERE datname = $1',
+              [dbName],
+            );
+            const rawConnLimit = (dbMetaRes.rows[0] as { datconnlimit?: number | null } | undefined)
+              ?.datconnlimit;
+            const connectionLimit =
+              rawConnLimit !== null && rawConnLimit !== undefined ? Number(rawConnLimit) : null;
+
+            const aclRes = await client.query(
+              `SELECT
+                 CASE WHEN a.grantee = 0 THEN NULL ELSE r.rolname END AS grantee_name,
+                 a.privilege_type,
+                 a.is_grantable
+               FROM pg_database d
+               CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+               LEFT JOIN pg_roles r ON r.oid = a.grantee
+               WHERE d.datname = $1
+                 AND (a.grantee = 0 OR r.rolname IS NOT NULL)`,
+              [dbName],
+            );
+            const aclEntries: DbAclEntry[] = (
+              aclRes.rows as Array<{
+                grantee_name?: string | null;
+                privilege_type?: string;
+                is_grantable?: boolean;
+              }>
+            ).map((row) => ({
+              granteeName: row.grantee_name ?? null,
+              privilegeType: String(row.privilege_type || ''),
+              isGrantable: Boolean(row.is_grantable),
+            }));
+            for (const stmt of buildCopyDbMetadataSql(stagingDbName, {
+              connectionLimit: Number.isFinite(connectionLimit) ? connectionLimit : null,
+              aclEntries,
+            })) {
               await client.query(stmt);
             }
 
