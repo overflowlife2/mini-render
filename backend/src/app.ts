@@ -38,6 +38,7 @@ import { createDiscoveryRoutes } from './routes/discoveryRoutes';
 import { createWebhookRoutes, type RequestWithRawBody } from './routes/webhookRoutes';
 import { createDatabaseRoutes } from './routes/databaseRoutes';
 import { createSettingsRoutes } from './routes/settingsRoutes';
+import { SystemContainerWatcher } from './services/systemWatcher';
 import { seedDemoData } from './demoSeeder';
 import { logger } from './utils/logger';
 
@@ -344,6 +345,15 @@ export async function createMiniRenderApp(
     res.status(status).json({ error: message });
   });
 
+  const retryAttempts = config.demoMode || dockerService.isMock ? 1 : 10;
+  const systemWatcher = new SystemContainerWatcher({
+    dockerService,
+    onCaddyRestart: async () => {
+      logger.info('Detected mini-render-caddy start event; resyncing Caddy routes');
+      await caddyService.syncWithRetry(retryAttempts, 1000);
+    },
+  });
+
   const startSchedulers = async () => {
     try {
       await dockerService.ensureNetwork(config.dockerNetwork);
@@ -353,7 +363,8 @@ export async function createMiniRenderApp(
       });
     }
     await discoveryService.startWatcher();
-    await caddyService.syncWithRetry(config.demoMode || dockerService.isMock ? 1 : 10, 1000);
+    await systemWatcher.start();
+    await caddyService.syncWithRetry(retryAttempts, 1000);
     await redisService.reconcileUsers();
     ddnsService.startScheduler();
     deployService.startGitPoller();
@@ -361,6 +372,7 @@ export async function createMiniRenderApp(
   };
 
   const shutdown = () => {
+    systemWatcher.stop();
     discoveryService.stopWatcher();
     ddnsService.stopScheduler();
     deployService.stopGitPoller();

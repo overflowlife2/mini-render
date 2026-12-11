@@ -14,6 +14,7 @@ import { DEFAULT_CADDY_ADMIN_URL, resolveCaddyAdminUrl } from '../config';
 import { openDatabase } from '../db/sqlite';
 import { SettingsService } from '../services/settingsService';
 import { MockDockerDriver } from '../services/dockerService';
+import { SystemContainerWatcher } from '../services/systemWatcher';
 
 describe('caddyService', () => {
   it('builds valid Caddy JSON config with restricted Unix socket admin API by default', () => {
@@ -160,5 +161,49 @@ describe('caddyService', () => {
     expect(attempts).toBe(3);
     expect(status.lastSyncStatus).toBe('ok');
     db.close();
+  });
+
+  it('automatically resyncs routes when mini-render-caddy emits a Docker start event', async () => {
+    const db = openDatabase(':memory:');
+    const settings = new SettingsService(db, 'test-master');
+    settings.updateMany({ base_domain: 'mitsuo.duckdns.org', panel_subdomain: 'panel' });
+    const docker = new MockDockerDriver([
+      {
+        name: 'mini-render-caddy',
+        image: 'caddy:2-alpine',
+        ports: [80, 443],
+        labels: { 'mini-render.system': 'true', 'mini-render.role': 'caddy' },
+      },
+    ]);
+
+    let attempts = 0;
+    const pushedBodies: string[] = [];
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock', async (_url, init) => {
+      attempts++;
+      if (attempts === 1) {
+        throw new Error('connect ENOENT /var/run/caddy/admin.sock');
+      }
+      pushedBodies.push(init?.body || '');
+      return { ok: true, status: 200, text: async () => '' };
+    });
+
+    const watcher = new SystemContainerWatcher({
+      dockerService: docker,
+      onCaddyRestart: () => caddy.syncWithRetry(3, 5),
+    });
+    await watcher.start();
+
+    try {
+      await docker.restartContainer('mini-render-caddy');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(attempts).toBe(2);
+      expect(pushedBodies).toHaveLength(1);
+      expect(pushedBodies[0]).toContain('panel.mitsuo.duckdns.org');
+      expect(caddy.getStatus().lastSyncStatus).toBe('ok');
+    } finally {
+      watcher.stop();
+      db.close();
+    }
   });
 });

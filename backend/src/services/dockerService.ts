@@ -60,6 +60,7 @@ export interface DockerLifecycleEvent {
   action: string;
   containerId: string;
   containerName?: string;
+  attributes?: Record<string, string>;
 }
 
 export interface IDockerDriver {
@@ -475,7 +476,7 @@ export class RealDockerDriver implements IDockerDriver {
           const parsed = JSON.parse(line) as {
             Action?: string;
             id?: string;
-            Actor?: { ID?: string; Attributes?: { name?: string } };
+            Actor?: { ID?: string; Attributes?: Record<string, string> };
           };
           const containerId = parsed.Actor?.ID || parsed.id || '';
           if (containerId && parsed.Action) {
@@ -483,12 +484,17 @@ export class RealDockerDriver implements IDockerDriver {
               action: parsed.Action,
               containerId,
               containerName: parsed.Actor?.Attributes?.name,
+              attributes: parsed.Actor?.Attributes,
             });
           }
         } catch {
           // Ignore malformed event line
         }
       }
+    });
+
+    stream.on('error', (err: Error) => {
+      logger.warn('Docker events stream error', { error: err.message });
     });
 
     return () => {
@@ -553,7 +559,12 @@ export class MockDockerDriver implements IDockerDriver {
       createdAt: c.createdAt || new Date().toISOString(),
     };
     this.containers.set(id, rec);
-    this.emitter.emit('event', { action: 'start', containerId: id, containerName: rec.name });
+    this.emitter.emit('event', {
+      action: 'start',
+      containerId: id,
+      containerName: rec.name,
+      attributes: { name: rec.name, ...rec.labels },
+    });
     return id;
   }
 
@@ -650,7 +661,12 @@ export class MockDockerDriver implements IDockerDriver {
       sizeBytes: 120 * 1024 * 1024,
       createdAt: new Date().toISOString(),
     });
-    this.emitter.emit('event', { action: 'start', containerId: id, containerName: opts.name });
+    this.emitter.emit('event', {
+      action: 'start',
+      containerId: id,
+      containerName: opts.name,
+      attributes: { name: opts.name, ...opts.labels },
+    });
     return id;
   }
 
@@ -658,7 +674,12 @@ export class MockDockerDriver implements IDockerDriver {
     const found = this.find(idOrName);
     if (!found) return;
     this.containers.delete(found.id);
-    this.emitter.emit('event', { action: 'destroy', containerId: found.id, containerName: found.name });
+    this.emitter.emit('event', {
+      action: 'destroy',
+      containerId: found.id,
+      containerName: found.name,
+      attributes: { name: found.name, ...found.labels },
+    });
   }
 
   async restartContainer(idOrName: string): Promise<void> {
@@ -667,7 +688,12 @@ export class MockDockerDriver implements IDockerDriver {
     found.state = 'running';
     found.statusText = 'Up 1 second';
     found.logs.push(`[${new Date().toISOString()}] Container restarted`);
-    this.emitter.emit('event', { action: 'start', containerId: found.id, containerName: found.name });
+    this.emitter.emit('event', {
+      action: 'start',
+      containerId: found.id,
+      containerName: found.name,
+      attributes: { name: found.name, ...found.labels },
+    });
   }
 
   async pullImage(image: string, onLog?: (line: string) => void): Promise<void> {

@@ -51,6 +51,10 @@ services:
     image: caddy:2-alpine
     container_name: mini-render-caddy
     restart: unless-stopped
+    command:
+      - "sh"
+      - "-c"
+      - "rm -f /var/run/caddy/admin.sock && exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume"
     ports:
       - "80:80"
       - "443:443"
@@ -62,6 +66,7 @@ services:
       - caddy_admin:/var/run/caddy
     labels:
       mini-render.system: "true"
+      mini-render.role: "caddy"
     networks:
       - mini-render-net
 
