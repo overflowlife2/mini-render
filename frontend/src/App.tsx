@@ -14,6 +14,7 @@ import type { DashboardData, UserInfo } from './types';
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [requiresSetupToken, setRequiresSetupToken] = useState(false);
   const [user, setUser] = useState<UserInfo | null>(null);
 
   const [section, setSection] = useState<NavSection>('dashboard');
@@ -38,8 +39,11 @@ export const App: React.FC = () => {
 
     const bootstrap = async () => {
       try {
-        const status = await apiRequest<{ needsSetup: boolean }>('/api/auth/status');
+        const status = await apiRequest<{ needsSetup: boolean; requiresSetupToken?: boolean }>(
+          '/api/auth/status',
+        );
         setNeedsSetup(status.needsSetup);
+        setRequiresSetupToken(Boolean(status.requiresSetupToken));
         if (!status.needsSetup) {
           try {
             const me = await apiRequest<{ user: UserInfo }>('/api/auth/me');
@@ -68,8 +72,10 @@ export const App: React.FC = () => {
     return (
       <AuthPage
         needsSetup={needsSetup}
+        requiresSetupToken={requiresSetupToken}
         onAuthenticated={async (loggedInUser) => {
           setNeedsSetup(false);
+          setRequiresSetupToken(false);
           setUser(loggedInUser);
           await refreshDashboard();
         }}

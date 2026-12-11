@@ -1,6 +1,10 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import type { AuthService } from '../services/authService';
+import {
+  AdminAlreadyInitializedError,
+  SetupTokenError,
+  type AuthService,
+} from '../services/authService';
 import {
   createAuthMiddleware,
   SESSION_COOKIE_NAME,
@@ -11,6 +15,10 @@ import { recordAuditLog, type SqliteDb } from '../db/sqlite';
 const credentialsSchema = z.object({
   username: z.string().min(2).max(64),
   password: z.string().min(8).max(128),
+});
+
+const setupSchema = credentialsSchema.extend({
+  setupToken: z.string().max(256).optional(),
 });
 
 const changePasswordSchema = z.object({
@@ -35,17 +43,32 @@ export function createAuthRoutes(
   });
 
   router.get('/status', (_req, res) => {
-    res.json({ needsSetup: !authService.hasAdmin() });
+    res.json({
+      needsSetup: !authService.hasAdmin(),
+      requiresSetupToken: authService.requiresSetupToken(),
+    });
   });
 
   router.post('/setup', (req, res, next) => {
     try {
-      const parsed = credentialsSchema.parse(req.body);
-      const { user, token } = authService.setupAdmin(parsed.username, parsed.password);
+      const parsed = setupSchema.parse(req.body);
+      const { user, token } = authService.setupAdmin(
+        parsed.username,
+        parsed.password,
+        parsed.setupToken,
+      );
       recordAuditLog(db, user.username, 'auth.setup', user.username, 'Initial admin created');
       res.cookie(SESSION_COOKIE_NAME, token, cookieOpts(req.secure));
       res.status(201).json({ user, token });
     } catch (err) {
+      if (err instanceof AdminAlreadyInitializedError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      if (err instanceof SetupTokenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       next(err);
     }
   });

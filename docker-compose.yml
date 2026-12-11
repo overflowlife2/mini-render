@@ -16,6 +16,7 @@ services:
       DATA_DIR: "/data"
       MASTER_KEY: "${MASTER_KEY}"
       JWT_SECRET: "${JWT_SECRET}"
+      SETUP_TOKEN: "${SETUP_TOKEN:-}"
       DOCKER_SOCKET: "/var/run/docker.sock"
       DOCKER_NETWORK: "mini-render-net"
       BUILD_CONCURRENCY: "${BUILD_CONCURRENCY:-1}"

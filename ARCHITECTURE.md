@@ -66,5 +66,5 @@ sequenceDiagram
 ## 5. セキュリティ設計
 
 - **暗号化保存 (Encryption at Rest)**: アプリの `.env` 値、DB/Redis パスワード、GitHub PAT、DDNS トークン、Webhook シークレットはすべて `MASTER_KEY` から `scrypt` 導出した鍵で **AES-256-GCM** 暗号化し、`v1:<iv>:<tag>:<ciphertext>` 形式で SQLite に保存します。
-- **認証**: 管理者パスワードはランダムソルト付き `scrypt` + `timingSafeEqual` で検証し、セッションは `HttpOnly; SameSite=Lax` Cookie の HMAC-SHA256 JWT で管理します。
+- **認証**: 初回管理者登録 (`POST /api/auth/setup`) はワンタイムの `SETUP_TOKEN`（または `/data/setup-token`）を定数時間比較 (`crypto.timingSafeEqual`) で検証し、登録完了後にトークンを失効・削除します。管理者パスワードはランダムソルト付き `scrypt` + `timingSafeEqual` で検証し、セッションは `HttpOnly; SameSite=Lax` Cookie の HMAC-SHA256 JWT で管理します。
 - **ログ秘匿**: `maskSecrets()` により、GitHub PAT や認証ヘッダがビルドログ・エラーメッセージに一切出力されないようマスクします。

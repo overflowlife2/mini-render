@@ -1,16 +1,22 @@
 import React, { useState } from 'react';
-import { Lock, Server, User } from 'lucide-react';
+import { KeyRound, Lock, Server, User } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { UserInfo } from '../types';
 
 interface AuthPageProps {
   needsSetup: boolean;
+  requiresSetupToken?: boolean;
   onAuthenticated: (user: UserInfo) => void;
 }
 
-export const AuthPage: React.FC<AuthPageProps> = ({ needsSetup, onAuthenticated }) => {
+export const AuthPage: React.FC<AuthPageProps> = ({
+  needsSetup,
+  requiresSetupToken = false,
+  onAuthenticated,
+}) => {
   const [username, setUsername] = useState('mitsuo');
   const [password, setPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -20,9 +26,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({ needsSetup, onAuthenticated 
     setError('');
     try {
       const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
+      const payload =
+        needsSetup && requiresSetupToken
+          ? { username, password, setupToken }
+          : { username, password };
       const res = await apiRequest<{ user: UserInfo }>(endpoint, {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify(payload),
       });
       onAuthenticated(res.user);
     } catch (err) {
@@ -86,6 +96,29 @@ export const AuthPage: React.FC<AuthPageProps> = ({ needsSetup, onAuthenticated 
               />
             </div>
           </div>
+
+          {needsSetup && requiresSetupToken && (
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                セットアップトークン
+              </label>
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="password"
+                  required
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                  placeholder="SETUP_TOKEN または ./data/setup-token"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2.5 pl-9 pr-3 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <p className="mt-1.5 text-[11px] text-slate-400">
+                サーバーの <code className="text-slate-300">.env (SETUP_TOKEN)</code> または{' '}
+                <code className="text-slate-300">./data/setup-token</code> の値を入力してください
+              </p>
+            </div>
+          )}
 
           <button
             type="submit"

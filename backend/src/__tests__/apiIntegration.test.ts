@@ -22,6 +22,7 @@ describe('API end-to-end integration', () => {
       dataDir: tmpDir,
       masterKey: 'integration-master-key-32-chars!!',
       jwtSecret: 'integration-jwt-secret-32-chars!!',
+      setupToken: '',
       dockerSocket: '/var/run/docker.sock',
       dockerNetwork: 'mini-render-net',
       buildConcurrency: 1,
@@ -178,5 +179,142 @@ describe('API end-to-end integration', () => {
     expect(caddyRes.status).toBe(200);
     const caddyJson = (await caddyRes.json()) as { routes: Array<{ hosts: string[] }> };
     expect(caddyJson.routes.some((r) => r.hosts.includes('hatena.mitsuo-oci.duckdns.org'))).toBe(true);
+  });
+
+  it('requires a one-time setup token for initial admin registration when demoMode is false', async () => {
+    const startApp = async (explicitSetupToken = '') => {
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-setup-guard-'));
+      const testCtx = await createMiniRenderApp(
+        {
+          port: 0,
+          nodeEnv: 'production',
+          dataDir,
+          masterKey: 'guard-master-key-32-characters!!',
+          jwtSecret: 'guard-jwt-secret-32-characters!!',
+          setupToken: explicitSetupToken,
+          dockerSocket: '/var/run/docker.sock',
+          dockerNetwork: 'mini-render-net',
+          buildConcurrency: 1,
+          caddyAdminUrl: 'unix:///var/run/caddy/admin.sock',
+          pgAdminHost: 'postgres',
+          pgAdminPort: 5432,
+          pgAdminUser: 'postgres',
+          pgAdminPassword: 'pg-password',
+          pgExternalHost: '',
+          pgExternalPort: 5432,
+          redisHost: 'redis',
+          redisPort: 6379,
+          redisPassword: 'redis-password',
+          demoMode: false,
+        },
+        {
+          dockerDriver: ctx.dockerService,
+          caddyFetcher: async () => ({ ok: true, status: 200, text: async () => '' }),
+          ddnsFetcher: async () => ({ ok: true, status: 200, text: async () => '203.0.113.42' }),
+        },
+      );
+      let srv!: ReturnType<MiniRenderContext['app']['listen']>;
+      await new Promise<void>((resolve) => {
+        srv = testCtx.app.listen(0, '127.0.0.1', () => resolve());
+      });
+      const addr = srv.address() as AddressInfo;
+      return {
+        testCtx,
+        srv,
+        dataDir,
+        url: `http://127.0.0.1:${addr.port}`,
+      };
+    };
+
+    // Case A: Auto-generated setup-token file on disk
+    const fileCase = await startApp('');
+    try {
+      const tokenPath = path.join(fileCase.dataDir, 'setup-token');
+      expect(fs.existsSync(tokenPath)).toBe(true);
+      const generatedToken = fs.readFileSync(tokenPath, 'utf8').trim();
+      expect(generatedToken.length).toBeGreaterThanOrEqual(32);
+
+      const statusRes = await fetch(`${fileCase.url}/api/auth/status`);
+      expect(statusRes.status).toBe(200);
+      expect(await statusRes.json()).toEqual({ needsSetup: true, requiresSetupToken: true });
+
+      const missingTokenRes = await fetch(`${fileCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'attacker', password: 'password1234' }),
+      });
+      expect(missingTokenRes.status).toBe(403);
+
+      const wrongTokenRes = await fetch(`${fileCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username: 'attacker',
+          password: 'password1234',
+          setupToken: 'wrong-token-value',
+        }),
+      });
+      expect(wrongTokenRes.status).toBe(403);
+
+      const validSetupRes = await fetch(`${fileCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username: 'mitsuo',
+          password: 'password1234',
+          setupToken: generatedToken,
+        }),
+      });
+      expect(validSetupRes.status).toBe(201);
+      expect(fs.existsSync(tokenPath)).toBe(false);
+
+      const afterStatus = await fetch(`${fileCase.url}/api/auth/status`);
+      expect(await afterStatus.json()).toEqual({ needsSetup: false, requiresSetupToken: false });
+
+      const repeatRes = await fetch(`${fileCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username: 'attacker2',
+          password: 'password1234',
+          setupToken: generatedToken,
+        }),
+      });
+      expect(repeatRes.status).toBe(409);
+    } finally {
+      fileCase.testCtx.shutdown();
+      await new Promise<void>((resolve) => fileCase.srv.close(() => resolve()));
+      fs.rmSync(fileCase.dataDir, { recursive: true, force: true });
+    }
+
+    // Case B: Explicit SETUP_TOKEN env var
+    const envCase = await startApp('explicit-env-setup-secret-123');
+    try {
+      const wrongEnvRes = await fetch(`${envCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username: 'attacker',
+          password: 'password1234',
+          setupToken: 'not-matching',
+        }),
+      });
+      expect(wrongEnvRes.status).toBe(403);
+
+      const okEnvRes = await fetch(`${envCase.url}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username: 'mitsuo',
+          password: 'password1234',
+          setupToken: 'explicit-env-setup-secret-123',
+        }),
+      });
+      expect(okEnvRes.status).toBe(201);
+    } finally {
+      envCase.testCtx.shutdown();
+      await new Promise<void>((resolve) => envCase.srv.close(() => resolve()));
+      fs.rmSync(envCase.dataDir, { recursive: true, force: true });
+    }
   });
 });

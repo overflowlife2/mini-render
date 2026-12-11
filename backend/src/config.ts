@@ -26,6 +26,7 @@ export interface AppConfig {
   dataDir: string;
   masterKey: string;
   jwtSecret: string;
+  setupToken: string;
   dockerSocket: string;
   dockerNetwork: string;
   buildConcurrency: number;
@@ -84,6 +85,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir,
     masterKey,
     jwtSecret,
+    setupToken: isPlaceholder(env.SETUP_TOKEN) ? '' : (env.SETUP_TOKEN || '').trim(),
     dockerSocket: env.DOCKER_SOCKET || '/var/run/docker.sock',
     dockerNetwork: env.DOCKER_NETWORK || 'mini-render-net',
     buildConcurrency: Math.max(1, Number(env.BUILD_CONCURRENCY || 1)),

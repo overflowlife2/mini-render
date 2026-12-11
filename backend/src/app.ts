@@ -78,7 +78,24 @@ export async function createMiniRenderApp(
   const dbPath = overrides.dbPath || path.join(config.dataDir, 'mini-render.sqlite');
   const db = openDatabase(dbPath);
 
-  const authService = new AuthService(db, config.jwtSecret);
+  const setupTokenFilePath = path.join(config.dataDir, 'setup-token');
+  const authService = new AuthService(db, config.jwtSecret, {
+    setupToken: config.setupToken,
+    setupTokenFilePath,
+    requireSetupToken: !config.demoMode || Boolean(config.setupToken),
+  });
+  if (!authService.hasAdmin() && authService.requiresSetupToken()) {
+    const tokenSource = authService.getSetupTokenSource();
+    if (tokenSource.source === 'env') {
+      logger.info(
+        'Initial admin setup is protected by SETUP_TOKEN from environment (.env). Use that token to register the first admin.',
+      );
+    } else if (tokenSource.source === 'file' && tokenSource.filePath) {
+      logger.info(
+        `Initial admin setup is protected by a one-time setup token written to "${tokenSource.filePath}" (e.g. cat ./data/setup-token).`,
+      );
+    }
+  }
   const settingsService = new SettingsService(db, config.masterKey);
 
   let dockerService: IDockerDriver;
