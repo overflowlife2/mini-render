@@ -11,7 +11,7 @@ Mini-Render は、OCI Free Tier のような単一 VPS (ARM64 / AMD64) 上で最
 2. **`mini-render-caddy` (Ingress & Auto-SSL)**
    - `caddy:2-alpine` (標準 HTTP-01) または `caddy/Dockerfile.dns01` (`xcaddy` ビルド版 Cloudflare / DuckDNS DNS-01)
    - Admin API (`unix//var/run/caddy/admin.sock|0600`) は専用ボリューム `caddy_admin` 経由で `mini-render` と `caddy` のみで共有し、アプリ用ネットワーク `mini-render-net` には露出しない
-   - 起動時に残存ソケット `/var/run/caddy/admin.sock` を削除した上で `--resume`（`caddy_config:/config/caddy/autosave.json`）で起動し、`SystemContainerWatcher` が `mini-render-caddy` の Docker `start` イベントを検知して自動再同期するため、Caddy 単体再起動時も公開ルートを維持する
+   - 起動スクリプト ([caddy/start-caddy.sh](caddy/start-caddy.sh)) により残存ソケット `/var/run/caddy/admin.sock` の削除および旧版 TCP Admin 設定の `/config/caddy/autosave.json` を自動移行（`caddy validate` 検証付き）した上で `--resume` 起動し、`SystemContainerWatcher` が `mini-render-caddy` の Docker `start` イベントを検知して自動再同期するため、Caddy 単体再起動や旧版からのアップグレード時も公開ルートと Unix ソケットを維持する
 3. **`mini-render-postgres` (Shared PostgreSQL 16 DBaaS)**
    - アプリごとに専有ユーザー (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) と専用データベースを作成し、`PUBLIC` 権限を剥奪して分離
 4. **`mini-render-redis` (Shared Redis 7 DBaaS)**

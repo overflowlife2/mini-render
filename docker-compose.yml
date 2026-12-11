@@ -51,16 +51,14 @@ services:
     image: caddy:2-alpine
     container_name: mini-render-caddy
     restart: unless-stopped
-    command:
-      - "sh"
-      - "-c"
-      - "rm -f /var/run/caddy/admin.sock && exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume"
+    command: ["sh", "/etc/caddy/start-caddy.sh"]
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     volumes:
       - ./caddy/Caddyfile.bootstrap:/etc/caddy/Caddyfile:ro
+      - ./caddy/start-caddy.sh:/etc/caddy/start-caddy.sh:ro
       - caddy_data:/data
       - caddy_config:/config
       - caddy_admin:/var/run/caddy

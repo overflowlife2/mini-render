@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -204,6 +205,138 @@ describe('caddyService', () => {
     } finally {
       watcher.stop();
       db.close();
+    }
+  });
+
+  it('migrates legacy TCP admin autosave.json to Unix socket before running caddy --resume', () => {
+    const shBin =
+      process.platform === 'win32'
+        ? fs.existsSync('C:\\Program Files\\Git\\usr\\bin\\sh.exe')
+          ? 'C:\\Program Files\\Git\\usr\\bin\\sh.exe'
+          : 'sh'
+        : 'sh';
+    const startScriptPath = path.resolve(__dirname, '../../../caddy/start-caddy.sh');
+    expect(fs.existsSync(startScriptPath)).toBe(true);
+    expect(fs.readFileSync(startScriptPath, 'utf8')).not.toContain('\r');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-caddy-migrate-'));
+    try {
+      const toPosix = (p: string) =>
+        process.platform === 'win32'
+          ? p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d: string) => `/${d.toLowerCase()}`)
+          : p;
+
+      const argsLogPath = path.join(tmpDir, 'caddy-args.txt');
+      const fakeCaddyPath = path.join(tmpDir, 'fake-caddy.sh');
+      const nodeBinPosix = toPosix(process.execPath);
+      const argsLogPosix = toPosix(argsLogPath);
+      const fakeCaddyScript = [
+        '#!/bin/sh',
+        'set -eu',
+        'if [ "${1:-}" = "validate" ]; then',
+        '  cfg=""',
+        '  shift',
+        '  while [ "$#" -gt 0 ]; do',
+        '    if [ "$1" = "--config" ]; then cfg="$2"; shift 2; else shift; fi',
+        '  done',
+        `  exec "${nodeBinPosix}" -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(!d||typeof d!=='object')process.exit(1);" "$cfg"`,
+        'fi',
+        `printf '%s\\n' "$*" > "${argsLogPosix}"`,
+        '',
+      ].join('\n');
+      fs.writeFileSync(fakeCaddyPath, fakeCaddyScript, { encoding: 'utf8', mode: 0o755 });
+
+      const bootstrapPath = path.join(tmpDir, 'Caddyfile');
+      fs.writeFileSync(bootstrapPath, ':80 {\n  respond "ok" 200\n}\n', 'utf8');
+
+      const sockFile = path.join(tmpDir, 'admin.sock');
+      const autosavePath = path.join(tmpDir, 'autosave.json');
+      const scriptPosix = toPosix(startScriptPath);
+      const fakeCaddyPosix = toPosix(fakeCaddyPath);
+      const sockPosix = toPosix(sockFile);
+      const expectedListen = `unix/${sockPosix}|0600`;
+
+      const runStart = () => {
+        const testPath =
+          process.platform === 'win32' && fs.existsSync('C:\\Program Files\\Git\\usr\\bin')
+            ? `C:\\Program Files\\Git\\usr\\bin${path.delimiter}${process.env.PATH || ''}`
+            : process.env.PATH || '';
+        execFileSync(shBin, [scriptPosix], {
+          env: {
+            ...process.env,
+            PATH: testPath,
+            CADDY_AUTOSAVE_PATH: toPosix(autosavePath),
+            CADDY_ADMIN_SOCK: sockPosix,
+            CADDY_BOOTSTRAP_CONFIG: toPosix(bootstrapPath),
+            CADDY_BIN: fakeCaddyPosix,
+          },
+          stdio: 'pipe',
+        });
+      };
+
+      // Case 1: Minified legacy TCP admin + nested "/admin" route untouched + stale socket deleted
+      fs.writeFileSync(sockFile, 'stale', 'utf8');
+      fs.writeFileSync(
+        autosavePath,
+        JSON.stringify({
+          admin: { listen: '0.0.0.0:2019' },
+          apps: {
+            http: {
+              servers: {
+                s: { routes: [{ match: [{ path: ['/admin'] }], handle: [{ handler: 'reverse_proxy' }] }] },
+              },
+            },
+          },
+        }),
+        'utf8',
+      );
+      runStart();
+      expect(fs.existsSync(sockFile)).toBe(false);
+      const migrated1 = JSON.parse(fs.readFileSync(autosavePath, 'utf8'));
+      expect(migrated1.admin).toEqual({ listen: expectedListen });
+      expect(migrated1.apps.http.servers.s.routes[0].match[0].path).toEqual(['/admin']);
+      expect(fs.readFileSync(argsLogPath, 'utf8')).toContain('--resume');
+
+      // Case 2: Multi-line formatted JSON with nested objects inside "admin"
+      fs.writeFileSync(
+        autosavePath,
+        JSON.stringify(
+          {
+            admin: {
+              listen: ':2019',
+              config: { persist: true },
+              enforce_origin: true,
+            },
+            apps: { http: { servers: { srv0: { listen: [':443'] } } } },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      runStart();
+      const migrated2 = JSON.parse(fs.readFileSync(autosavePath, 'utf8'));
+      expect(migrated2.admin).toEqual({ listen: expectedListen });
+      expect(migrated2.apps.http.servers.srv0.listen).toEqual([':443']);
+
+      // Case 3: Legacy autosave omitting "admin" completely injects Unix socket block
+      fs.writeFileSync(
+        autosavePath,
+        JSON.stringify({ apps: { http: { servers: { srv0: { listen: [':80'] } } } } }),
+        'utf8',
+      );
+      runStart();
+      const migrated3 = JSON.parse(fs.readFileSync(autosavePath, 'utf8'));
+      expect(migrated3.admin).toEqual({ listen: expectedListen });
+      expect(migrated3.apps.http.servers.srv0.listen).toEqual([':80']);
+
+      // Case 4: Corrupt/unvalidatable autosave.json is quarantined to autosave.json.legacy
+      fs.writeFileSync(autosavePath, '{"admin":{"listen":":2019"}, BROKEN_JSON', 'utf8');
+      runStart();
+      expect(fs.existsSync(autosavePath)).toBe(false);
+      expect(fs.existsSync(`${autosavePath}.legacy`)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
