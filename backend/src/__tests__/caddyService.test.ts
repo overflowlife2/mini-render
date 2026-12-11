@@ -1,11 +1,21 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildCaddyConfig, CaddyService } from '../services/caddyService';
+import {
+  buildCaddyConfig,
+  CaddyService,
+  DEFAULT_CADDY_ADMIN_LISTEN,
+  resolveCaddyAdminListen,
+} from '../services/caddyService';
 import { openDatabase } from '../db/sqlite';
 import { SettingsService } from '../services/settingsService';
 import { MockDockerDriver } from '../services/dockerService';
 
 describe('caddyService', () => {
-  it('builds valid Caddy JSON config with panel, apps, discovered routes, and DNS-01 TLS', () => {
+  it('builds valid Caddy JSON config with restricted Unix socket admin API by default', () => {
     const config = buildCaddyConfig({
       panelHosts: ['panel.mitsuo.duckdns.org'],
       panelDial: 'mini-render:3000',
@@ -27,6 +37,9 @@ describe('caddyService', () => {
       acmeEmail: 'mitsuo@example.com',
     });
 
+    expect((config.admin as { listen: string }).listen).toBe(DEFAULT_CADDY_ADMIN_LISTEN);
+    expect((config.admin as { listen: string }).listen).toBe('unix//var/run/caddy/admin.sock|0600');
+
     const httpApp = (config.apps as Record<string, any>).http;
     const routes = httpApp.servers.mini_render_ingress.routes as Array<any>;
     expect(routes).toHaveLength(4); // panel + 1 app + 1 discovered + /health
@@ -38,24 +51,56 @@ describe('caddyService', () => {
     expect(tlsPolicy.issuers[0].email).toBe('mitsuo@example.com');
   });
 
-  it('posts generated JSON config to Caddy Admin API on sync()', async () => {
+  it('resolves unix:// URLs to 0600 Unix socket listen addresses', () => {
+    expect(resolveCaddyAdminListen('unix:///var/run/caddy/admin.sock')).toBe(
+      'unix//var/run/caddy/admin.sock|0600',
+    );
+    expect(resolveCaddyAdminListen('http://0.0.0.0:2019')).toBe('127.0.0.1:2019');
+  });
+
+  it('posts generated JSON config over Unix domain socket / named pipe on sync()', async () => {
     const db = openDatabase(':memory:');
     const settings = new SettingsService(db, 'test-master');
     settings.updateMany({ base_domain: 'mitsuo.duckdns.org', panel_subdomain: 'panel' });
-
     const docker = new MockDockerDriver();
-    let capturedUrl = '';
-    let capturedBody = '';
-    const caddy = new CaddyService(db, settings, docker, 'http://caddy:2019', async (url, init) => {
-      capturedUrl = url;
-      capturedBody = init?.body || '';
-      return { ok: true, status: 200, text: async () => '' };
+
+    const sockPath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\mini-render-caddy-test-${crypto.randomUUID()}`
+        : path.join(os.tmpdir(), `mr-caddy-${crypto.randomUUID()}.sock`);
+
+    let receivedPath = '';
+    let receivedHost = '';
+    let receivedBody = '';
+
+    const server = http.createServer((req, res) => {
+      receivedPath = req.url || '';
+      receivedHost = req.headers.host || '';
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        receivedBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      });
     });
 
-    const status = await caddy.sync();
-    expect(status.lastSyncStatus).toBe('ok');
-    expect(capturedUrl).toBe('http://caddy:2019/load');
-    expect(capturedBody).toContain('panel.mitsuo.duckdns.org');
-    db.close();
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const caddy = new CaddyService(db, settings, docker, `unix://${sockPath}`);
+      const status = await caddy.sync();
+      expect(status.lastSyncStatus).toBe('ok');
+      expect(receivedPath).toBe('/load');
+      expect(receivedHost).toBe('localhost');
+      expect(receivedBody).toContain('panel.mitsuo.duckdns.org');
+      const parsed = JSON.parse(receivedBody) as { admin: { listen: string } };
+      expect(parsed.admin.listen).toBe(`unix/${sockPath}|0600`);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (process.platform !== 'win32' && fs.existsSync(sockPath)) {
+        fs.unlinkSync(sockPath);
+      }
+      db.close();
+    }
   });
 });

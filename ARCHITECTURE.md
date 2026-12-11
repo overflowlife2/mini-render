@@ -10,7 +10,7 @@ Mini-Render は、OCI Free Tier のような単一 VPS (ARM64 / AMD64) 上で最
    - Docker Socket (`/var/run/docker.sock`) + static `docker` CLI によるビルドとコンテナライフサイクル管理
 2. **`mini-render-caddy` (Ingress & Auto-SSL)**
    - `caddy:2-alpine` (標準 HTTP-01) または `caddy/Dockerfile.dns01` (`xcaddy` ビルド版 Cloudflare / DuckDNS DNS-01)
-   - Admin API (`http://caddy:2019/load`) は内部 Docker ネットワーク `mini-render-net` のみに露出し、外部インターネットからはアクセス不可
+   - Admin API (`unix//var/run/caddy/admin.sock|0600`) は専用ボリューム `caddy_admin` 経由で `mini-render` と `caddy` のみで共有し、アプリ用ネットワーク `mini-render-net` には露出しない
 3. **`mini-render-postgres` (Shared PostgreSQL 16 DBaaS)**
    - アプリごとに専有ユーザー (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) と専用データベースを作成し、`PUBLIC` 権限を剥奪して分離
 4. **`mini-render-redis` (Shared Redis 7 DBaaS)**
@@ -35,7 +35,7 @@ sequenceDiagram
   Q->>D: git clone/fetch + docker build -t mini-render/slug:id
   Q->>D: Create & start new container on mini-render-net
   Q->>Q: Wait & optional HTTP healthcheck
-  Q->>C: POST http://caddy:2019/load (route -> new container)
+  Q->>C: POST /load over Unix Socket (route -> new container)
   Q->>D: Stop & remove previous container
   Q->>D: Prune images older than last 3 succeeded deploys
 ```

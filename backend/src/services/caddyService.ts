@@ -1,7 +1,98 @@
+import http from 'node:http';
 import type { SqliteDb } from '../db/sqlite';
 import type { SettingsService, TlsMode } from './settingsService';
 import type { IDockerDriver } from './dockerService';
 import { logger } from '../utils/logger';
+
+export const DEFAULT_CADDY_ADMIN_LISTEN = 'unix//var/run/caddy/admin.sock|0600';
+
+export function resolveCaddyAdminListen(caddyAdminUrl: string): string {
+  const trimmed = caddyAdminUrl.trim();
+  if (!trimmed || trimmed.startsWith('unix://')) {
+    const raw = trimmed ? trimmed.slice('unix://'.length) : '/var/run/caddy/admin.sock';
+    const socketPath = raw.split('|')[0] || '/var/run/caddy/admin.sock';
+    return `unix/${socketPath}|0600`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const port = parsed.port || '2019';
+    const host = parsed.hostname === '0.0.0.0' ? '127.0.0.1' : parsed.hostname;
+    return `${host}:${port}`;
+  } catch {
+    return DEFAULT_CADDY_ADMIN_LISTEN;
+  }
+}
+
+export function parseUnixLoadUrl(url: string): { socketPath: string; requestPath: string } {
+  const withoutScheme = url.slice('unix://'.length);
+  const pipeIdx = withoutScheme.indexOf('|');
+  const clean = pipeIdx >= 0 ? withoutScheme.slice(0, pipeIdx) : withoutScheme;
+  if (clean.endsWith('/load')) {
+    return { socketPath: clean.slice(0, -'/load'.length), requestPath: '/load' };
+  }
+  return { socketPath: clean, requestPath: '/load' };
+}
+
+export function createDefaultCaddyFetcher(): FetchLike {
+  return async (url, init) => {
+    if (!url.startsWith('unix://')) {
+      return fetch(url, init);
+    }
+
+    const { socketPath, requestPath } = parseUnixLoadUrl(url);
+    const body = init?.body || '';
+    const bodyBuf = Buffer.from(body, 'utf8');
+
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath,
+          path: requestPath,
+          method: init?.method || 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Host: 'localhost',
+            Origin: 'http://localhost',
+            'Content-Length': String(bodyBuf.length),
+            ...(init?.headers || {}),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer | string) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            const textBody = Buffer.concat(chunks).toString('utf8');
+            const status = res.statusCode || 500;
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              text: async () => textBody,
+            });
+          });
+        },
+      );
+
+      const onAbort = () => {
+        req.destroy(new Error('Caddy Unix socket request aborted'));
+      };
+      if (init?.signal) {
+        if (init.signal.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      req.on('error', (err) => {
+        reject(err);
+      });
+      req.write(bodyBuf);
+      req.end();
+    });
+  };
+}
 
 export interface CaddyRouteTarget {
   hosts: string[];
@@ -17,6 +108,7 @@ export interface CaddyConfigInput {
   discoveredTargets: Array<{ name: string; hosts: string[]; dial: string }>;
   tlsMode: TlsMode;
   acmeEmail: string;
+  adminListen?: string;
 }
 
 export interface CaddySyncStatus {
@@ -144,7 +236,7 @@ export function buildCaddyConfig(input: CaddyConfigInput): Record<string, unknow
 
   const config: Record<string, unknown> = {
     admin: {
-      listen: '0.0.0.0:2019',
+      listen: input.adminListen || DEFAULT_CADDY_ADMIN_LISTEN,
     },
     apps: {
       http: {
@@ -188,7 +280,7 @@ export class CaddyService {
     private readonly settingsService: SettingsService,
     private readonly dockerService: IDockerDriver,
     private readonly caddyAdminUrl: string,
-    private readonly fetcher: FetchLike = (url, init) => fetch(url, init),
+    private readonly fetcher: FetchLike = createDefaultCaddyFetcher(),
   ) {}
 
   async generateConfig(): Promise<{ config: Record<string, unknown>; routes: CaddyRouteTarget[] }> {
@@ -294,6 +386,7 @@ export class CaddyService {
       discoveredTargets,
       tlsMode: settings.tls_mode,
       acmeEmail: settings.acme_email,
+      adminListen: resolveCaddyAdminListen(this.caddyAdminUrl),
     });
 
     return { config, routes: routesSummary };

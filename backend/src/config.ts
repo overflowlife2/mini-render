@@ -69,7 +69,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dockerSocket: env.DOCKER_SOCKET || '/var/run/docker.sock',
     dockerNetwork: env.DOCKER_NETWORK || 'mini-render-net',
     buildConcurrency: Math.max(1, Number(env.BUILD_CONCURRENCY || 1)),
-    caddyAdminUrl: (env.CADDY_ADMIN_URL || 'http://caddy:2019').replace(/\/+$/, ''),
+    caddyAdminUrl: (env.CADDY_ADMIN_URL || 'unix:///var/run/caddy/admin.sock').replace(/\/+$/, ''),
     pgAdminHost: env.PG_ADMIN_HOST || 'postgres',
     pgAdminPort: Number(env.PG_ADMIN_PORT || 5432),
     pgAdminUser: env.PG_ADMIN_USER || 'postgres',

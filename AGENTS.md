@@ -82,4 +82,4 @@ npm run build
 - **GitHub Webhook HMAC**: 署名検証は必ず `express.json({ verify })` で保存した `req.rawBody` (`Buffer`) に対して行うこと。`JSON.stringify(req.body)` を使うと空白差異で署名が壊れます。
 - **PostgreSQL 識別子**: SQL 文にユーザー入力を埋め込む際は必ず `toPgIdentifier()` / `isValidPgIdentifier()` (`^[a-z][a-z0-9_]{1,48}$`) を通すこと。
 - **シークレット漏洩**: `.env` 値や GitHub PAT、DB パスワードをビルドログ・エラーメッセージ・未認証APIレスポンスに含めないこと（`maskSecrets()` を使用）。
-- **Caddy Admin API**: `2019` ポートは絶対に `docker-compose.yml` でホスト公開 (`ports:`) しないこと。
+- **Caddy Admin API**: `unix//var/run/caddy/admin.sock|0600` の専用 Unix ソケット (`caddy_admin` ボリューム) でのみ待ち受け、TCP ポートをホストやアプリ用ネットワークへ公開しないこと。

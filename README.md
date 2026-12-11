@@ -30,7 +30,7 @@ flowchart LR
   Caddy -->|panel.domain| Panel["Mini-Render Control Plane (:3000)"]
   Caddy -->|app1.domain| App1["Managed Web App 1"]
   Caddy -->|discovered.domain| Disc["既存 Docker コンテナ"]
-  Panel -->|Admin API :2019| Caddy
+  Panel -->|Admin API (Unix Socket 0600)| Caddy
   Panel -->|Docker Socket| Docker["Docker Engine (ARM64/AMD64)"]
   Panel -->|Metadata + AES-256-GCM| SQLite["node:sqlite (/data/mini-render.sqlite)"]
   App1 -->|mini-render-net| PG["PostgreSQL 16 (共有インスタンス・DB/ロール分離)"]
