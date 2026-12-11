@@ -1,6 +1,24 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { logger } from './utils/logger';
+
+export const DEFAULT_CADDY_ADMIN_URL = 'unix:///var/run/caddy/admin.sock';
+
+export function resolveCaddyAdminUrl(
+  rawUrl: string | undefined,
+  hasUnixSocketDir: boolean,
+): string {
+  const clean = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return DEFAULT_CADDY_ADMIN_URL;
+  if (clean === 'http://caddy:2019' && hasUnixSocketDir) {
+    logger.warn(
+      `Legacy CADDY_ADMIN_URL="${clean}" detected alongside /var/run/caddy; migrating to ${DEFAULT_CADDY_ADMIN_URL}.`,
+    );
+    return DEFAULT_CADDY_ADMIN_URL;
+  }
+  return clean;
+}
 
 export interface AppConfig {
   port: number;
@@ -69,7 +87,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dockerSocket: env.DOCKER_SOCKET || '/var/run/docker.sock',
     dockerNetwork: env.DOCKER_NETWORK || 'mini-render-net',
     buildConcurrency: Math.max(1, Number(env.BUILD_CONCURRENCY || 1)),
-    caddyAdminUrl: (env.CADDY_ADMIN_URL || 'unix:///var/run/caddy/admin.sock').replace(/\/+$/, ''),
+    caddyAdminUrl: resolveCaddyAdminUrl(env.CADDY_ADMIN_URL, fs.existsSync('/var/run/caddy')),
     pgAdminHost: env.PG_ADMIN_HOST || 'postgres',
     pgAdminPort: Number(env.PG_ADMIN_PORT || 5432),
     pgAdminUser: env.PG_ADMIN_USER || 'postgres',

@@ -10,6 +10,7 @@ import {
   DEFAULT_CADDY_ADMIN_LISTEN,
   resolveCaddyAdminListen,
 } from '../services/caddyService';
+import { DEFAULT_CADDY_ADMIN_URL, resolveCaddyAdminUrl } from '../config';
 import { openDatabase } from '../db/sqlite';
 import { SettingsService } from '../services/settingsService';
 import { MockDockerDriver } from '../services/dockerService';
@@ -51,11 +52,14 @@ describe('caddyService', () => {
     expect(tlsPolicy.issuers[0].email).toBe('mitsuo@example.com');
   });
 
-  it('resolves unix:// URLs to 0600 Unix socket listen addresses', () => {
+  it('resolves unix:// URLs to 0600 Unix socket listen addresses and migrates legacy caddy:2019', () => {
     expect(resolveCaddyAdminListen('unix:///var/run/caddy/admin.sock')).toBe(
       'unix//var/run/caddy/admin.sock|0600',
     );
     expect(resolveCaddyAdminListen('http://0.0.0.0:2019')).toBe('127.0.0.1:2019');
+    expect(resolveCaddyAdminUrl(undefined, false)).toBe(DEFAULT_CADDY_ADMIN_URL);
+    expect(resolveCaddyAdminUrl('http://caddy:2019', true)).toBe(DEFAULT_CADDY_ADMIN_URL);
+    expect(resolveCaddyAdminUrl('http://127.0.0.1:2019', true)).toBe('http://127.0.0.1:2019');
   });
 
   it('posts generated JSON config over Unix domain socket / named pipe on sync()', async () => {

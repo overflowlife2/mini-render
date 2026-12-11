@@ -132,6 +132,10 @@ if [ ! -f "${REPO_ROOT}/.env" ]; then
   echo "[5/6] .env created."
 else
   echo "[5/6] Existing .env found, keeping current secrets."
+  if grep -qE '^CADDY_ADMIN_URL=http://caddy:2019/?$' "${REPO_ROOT}/.env"; then
+    echo "[5/6] Migrating legacy CADDY_ADMIN_URL to unix:///var/run/caddy/admin.sock in .env..."
+    sed -i "s|^CADDY_ADMIN_URL=http://caddy:2019/\?$|CADDY_ADMIN_URL=unix:///var/run/caddy/admin.sock|" "${REPO_ROOT}/.env"
+  fi
 fi
 
 mkdir -p "${REPO_ROOT}/data"

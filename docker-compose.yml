@@ -19,7 +19,7 @@ services:
       DOCKER_SOCKET: "/var/run/docker.sock"
       DOCKER_NETWORK: "mini-render-net"
       BUILD_CONCURRENCY: "${BUILD_CONCURRENCY:-1}"
-      CADDY_ADMIN_URL: "${CADDY_ADMIN_URL:-unix:///var/run/caddy/admin.sock}"
+      CADDY_ADMIN_URL: "unix:///var/run/caddy/admin.sock"
       PG_ADMIN_HOST: "postgres"
       PG_ADMIN_PORT: "5432"
       PG_ADMIN_USER: "postgres"
