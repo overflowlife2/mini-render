@@ -369,7 +369,10 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         })(),
       );
 
-      const pipePromise = pipeline(combinedStream, restore.stdin);
+      let pipeErr: unknown = null;
+      const pipePromise = pipeline(combinedStream, restore.stdin).catch((err) => {
+        pipeErr = err;
+      });
 
       let dumpCode = -1;
       let restoreCode = -1;
@@ -378,11 +381,16 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       const checkDone = () => {
         finished++;
         if (finished < 2) return;
-        if (dumpCode === 0 && restoreCode === 0) {
-          pipePromise.then(() => resolve()).catch(reject);
-        } else {
-          reject(new Error(`Database clone failed (pg_dump=${dumpCode}, psql=${restoreCode}): ${errOut}`));
-        }
+        pipePromise.then(() => {
+          if (dumpCode === 0 && restoreCode === 0 && !pipeErr) {
+            resolve();
+          } else {
+            const extra = pipeErr instanceof Error ? ` (${pipeErr.message})` : '';
+            reject(
+              new Error(`Database clone failed (pg_dump=${dumpCode}, psql=${restoreCode}): ${errOut}${extra}`),
+            );
+          }
+        });
       };
 
       dump.on('error', reject);
@@ -585,6 +593,10 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         stderr += c.toString();
       });
 
+      input.on('error', (err) => {
+        gunzip.destroy(err);
+      });
+
       const decompressed = input.pipe(gunzip);
       const combinedStream = Readable.from(
         (async function* () {
@@ -595,7 +607,10 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         })(),
       );
 
-      const pipePromise = pipeline(combinedStream, psql.stdin);
+      let pipeErr: unknown = null;
+      const pipePromise = pipeline(combinedStream, psql.stdin).catch((err) => {
+        pipeErr = err;
+      });
       const exitPromise = new Promise<void>((resExit, rejExit) => {
         psql.on('error', rejExit);
         psql.on('close', (code) => {
@@ -604,7 +619,12 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
         });
       });
 
-      Promise.all([pipePromise, exitPromise]).then(() => resolve()).catch(reject);
+      Promise.all([pipePromise, exitPromise])
+        .then(() => {
+          if (pipeErr) reject(pipeErr);
+          else resolve();
+        })
+        .catch(reject);
     });
   }
 }
