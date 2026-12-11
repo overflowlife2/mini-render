@@ -86,6 +86,10 @@ describe('postgresService (DBaaS)', () => {
       expenses: prod.username,
     });
 
+    // Cross-database backup restore/delete must be rejected
+    await expect(pgService.restoreBackup(branch.id, backup.id)).rejects.toThrow(/Backup not found/);
+    expect(() => pgService.deleteBackup(backup.id, branch.id)).toThrow(/Backup not found/);
+
     // Mid-restore failure rolls back cleanly without dropping existing tables
     const brokenPath = path.join(tmpDir, 'backups', prod.dbName, 'broken.sql.gz');
     fs.writeFileSync(
@@ -184,6 +188,32 @@ describe('postgresService (DBaaS)', () => {
     expect(spawnCalls[0].args).toContain('-f');
     expect(spawnCalls[0].stagedSql).toContain('INSERT INTO demo VALUES (1);');
     expect(spawnCalls[0].stagedSql).toContain('ALTER TABLE');
+
+    // 3. Failing pg_dump in backupToFile leaves no partial .sql.gz or .tmp file on disk
+    const failBackupSpawn = (() => {
+      const proc = new EventEmitter() as EventEmitter & {
+        stderr: PassThrough;
+        stdout: PassThrough;
+      };
+      proc.stderr = new PassThrough();
+      proc.stdout = new PassThrough();
+      setImmediate(() => {
+        proc.stdout.write('-- partial dump\n');
+        proc.stdout.end();
+        proc.stderr.write('pg_dump: simulated server disconnect');
+        proc.emit('close', 1);
+      });
+      return proc;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const failDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      failBackupSpawn,
+    );
+    const outPath = path.join(tmpDir, 'out', 'failed-backup.sql.gz');
+    await expect(failDriver.backupToFile('mr_app', outPath)).rejects.toThrow(/pg_dump exited with code 1/);
+    expect(fs.existsSync(outPath)).toBe(false);
+    expect(fs.existsSync(`${outPath}.tmp`)).toBe(false);
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

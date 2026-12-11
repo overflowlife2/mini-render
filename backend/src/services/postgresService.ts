@@ -330,6 +330,7 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
     });
 
     await this.withAdminClient(opts.dbName, async (client) => {
+      await client.query(`ALTER SCHEMA public OWNER TO ${quotePgIdent(opts.username)}`);
       await client.query(`GRANT ALL ON SCHEMA public TO ${quotePgIdent(opts.username)}`);
       for (const ext of opts.extensions) {
         if (!ALLOWED_PG_EXTENSIONS.has(ext)) {
@@ -396,6 +397,9 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
 
       fs.appendFileSync(tempSqlPath, `\n${buildRestoreOwnershipSql(opts.targetUsername)}\n`, 'utf8');
       await this.runPsqlFile(opts.targetDbName, tempSqlPath);
+    } catch (err) {
+      await this.dropDatabaseAndRole(opts.targetDbName, opts.targetUsername).catch(() => undefined);
+      throw err;
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -522,46 +526,66 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
   }
 
   async backupToFile(dbName: string, outputGzPath: string): Promise<number> {
+    if (!isValidPgIdentifier(dbName)) {
+      throw new Error(`Invalid PostgreSQL database identifier: "${dbName}"`);
+    }
     fs.mkdirSync(path.dirname(outputGzPath), { recursive: true });
-    await new Promise<void>((resolve, reject) => {
-      const dump = spawn(
-        'pg_dump',
-        [
-          '-h',
-          this.adminCfg.host,
-          '-p',
-          String(this.adminCfg.port),
-          '-U',
-          this.adminCfg.user,
-          '--no-owner',
-          '--no-acl',
-          '--clean',
-          '--if-exists',
-          dbName,
-        ],
-        { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
-      );
+    const tmpGzPath = `${outputGzPath}.tmp`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const dump = this.spawnFn(
+          'pg_dump',
+          [
+            '-h',
+            this.adminCfg.host,
+            '-p',
+            String(this.adminCfg.port),
+            '-U',
+            this.adminCfg.user,
+            '--no-owner',
+            '--no-acl',
+            '--clean',
+            '--if-exists',
+            dbName,
+          ],
+          { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
+        );
 
-      let stderr = '';
-      dump.stderr.on('data', (c) => {
-        stderr += c.toString();
-      });
-
-      const gzip = zlib.createGzip();
-      const out = fs.createWriteStream(outputGzPath);
-
-      const pipePromise = pipeline(dump.stdout, gzip, out);
-      const exitPromise = new Promise<void>((resExit, rejExit) => {
-        dump.on('error', rejExit);
-        dump.on('close', (code) => {
-          if (code === 0) resExit();
-          else rejExit(new Error(`pg_dump exited with code ${code}: ${stderr}`));
+        let stderr = '';
+        dump.stderr.on('data', (c) => {
+          stderr += c.toString();
         });
-      });
 
-      Promise.all([pipePromise, exitPromise]).then(() => resolve()).catch(reject);
-    });
-    return fs.statSync(outputGzPath).size;
+        const gzip = zlib.createGzip();
+        const out = fs.createWriteStream(tmpGzPath);
+
+        let pipeErr: unknown = null;
+        const pipePromise = pipeline(dump.stdout, gzip, out).catch((err) => {
+          pipeErr = err;
+        });
+        const exitPromise = new Promise<void>((resExit, rejExit) => {
+          dump.on('error', rejExit);
+          dump.on('close', (code) => {
+            if (code === 0) resExit();
+            else rejExit(new Error(`pg_dump exited with code ${code}: ${stderr}`));
+          });
+        });
+
+        Promise.all([pipePromise, exitPromise])
+          .then(() => {
+            if (pipeErr) reject(pipeErr);
+            else resolve();
+          })
+          .catch(reject);
+      });
+      fs.renameSync(tmpGzPath, outputGzPath);
+      return fs.statSync(outputGzPath).size;
+    } catch (err) {
+      if (fs.existsSync(tmpGzPath)) {
+        fs.unlinkSync(tmpGzPath);
+      }
+      throw err;
+    }
   }
 
   async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {
@@ -1136,15 +1160,29 @@ export class PostgresService {
     };
   }
 
-  getBackupFilePath(backupId: string): { filePath: string; filename: string } {
-    const row = this.db
-      .prepare(
-        `SELECT b.filename, d.db_name
-         FROM db_backups b
-         JOIN managed_databases d ON d.id = b.database_id
-         WHERE b.id = ?`,
-      )
-      .get(backupId) as { filename: string; db_name: string } | undefined;
+  getBackupFilePath(
+    backupId: string,
+    expectedDatabaseId?: string,
+  ): { filePath: string; filename: string } {
+    const row = (
+      expectedDatabaseId
+        ? this.db
+            .prepare(
+              `SELECT b.filename, d.db_name
+               FROM db_backups b
+               JOIN managed_databases d ON d.id = b.database_id
+               WHERE b.id = ? AND b.database_id = ?`,
+            )
+            .get(backupId, expectedDatabaseId)
+        : this.db
+            .prepare(
+              `SELECT b.filename, d.db_name
+               FROM db_backups b
+               JOIN managed_databases d ON d.id = b.database_id
+               WHERE b.id = ?`,
+            )
+            .get(backupId)
+    ) as { filename: string; db_name: string } | undefined;
     if (!row) throw new Error(`Backup not found: ${backupId}`);
     return {
       filename: row.filename,
@@ -1157,18 +1195,20 @@ export class PostgresService {
     if (!dbRec || dbRec.engine !== 'postgres') {
       throw new Error(`PostgreSQL database not found: ${dbId}`);
     }
-    const { filePath } = this.getBackupFilePath(backupId);
+    const { filePath } = this.getBackupFilePath(backupId, dbId);
     await this.driver.restoreFromFile(dbRec.dbName, dbRec.username, filePath);
   }
 
-  deleteBackup(backupId: string): void {
-    try {
-      const { filePath } = this.getBackupFilePath(backupId);
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    } catch {
-      // Ignore if file already missing
+  deleteBackup(backupId: string, expectedDatabaseId?: string): void {
+    const { filePath } = this.getBackupFilePath(backupId, expectedDatabaseId);
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    if (expectedDatabaseId) {
+      this.db
+        .prepare('DELETE FROM db_backups WHERE id = ? AND database_id = ?')
+        .run(backupId, expectedDatabaseId);
+    } else {
+      this.db.prepare('DELETE FROM db_backups WHERE id = ?').run(backupId);
     }
-    this.db.prepare('DELETE FROM db_backups WHERE id = ?').run(backupId);
   }
 
   async deleteDatabase(dbId: string): Promise<void> {

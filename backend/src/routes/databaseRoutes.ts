@@ -169,8 +169,9 @@ export function createDatabaseRoutes(deps: {
 
   router.get('/databases/:id/backups/:backupId/download', (req, res, next) => {
     try {
+      const id = String(req.params.id);
       const backupId = String(req.params.backupId);
-      const { filePath, filename } = deps.postgresService.getBackupFilePath(backupId);
+      const { filePath, filename } = deps.postgresService.getBackupFilePath(backupId, id);
       if (!fs.existsSync(filePath)) {
         res.status(404).json({ error: 'Backup file not found on disk' });
         return;
@@ -195,8 +196,9 @@ export function createDatabaseRoutes(deps: {
 
   router.delete('/databases/:id/backups/:backupId', (req: AuthenticatedRequest, res, next) => {
     try {
+      const id = String(req.params.id);
       const backupId = String(req.params.backupId);
-      deps.postgresService.deleteBackup(backupId);
+      deps.postgresService.deleteBackup(backupId, id);
       recordAuditLog(deps.db, req.user?.username || 'admin', 'db.backup.delete', backupId);
       res.json({ ok: true });
     } catch (err) {
