@@ -709,9 +709,15 @@ export class DeployService {
       );
     } else {
       onLog(`Fetching latest changes for ${branch}...`);
-      await this.runChildCommand('git', [...gitAuthArgs, 'fetch', 'origin', branch], repoDir, onLog);
-      await this.runChildCommand('git', ['checkout', branch], repoDir, onLog);
-      await this.runChildCommand('git', ['reset', '--hard', `origin/${branch}`], repoDir, onLog);
+      await this.runChildCommand('git', ['remote', 'set-url', 'origin', repoUrl], repoDir, onLog);
+      await this.runChildCommand(
+        'git',
+        [...gitAuthArgs, 'fetch', '--depth', '1', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`],
+        repoDir,
+        onLog,
+      );
+      await this.runChildCommand('git', ['checkout', '-B', branch, `refs/remotes/origin/${branch}`], repoDir, onLog);
+      await this.runChildCommand('git', ['reset', '--hard', `refs/remotes/origin/${branch}`], repoDir, onLog);
     }
 
     const commitSha = (await this.runChildOutput('git', ['rev-parse', 'HEAD'], repoDir)).trim();

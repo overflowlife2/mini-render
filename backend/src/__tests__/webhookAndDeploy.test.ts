@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../db/sqlite';
 import { SettingsService } from '../services/settingsService';
@@ -279,6 +280,74 @@ describe('webhookAndDeploy', () => {
     expect(allContainers).toHaveLength(1);
     expect(allContainers[0].id).toBe(v1ContainerId);
     expect(appService.getApp(app.id)!.currentContainerId).toBe(v1ContainerId);
+
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('handles branch switch and repo URL change on shallow git workspaces', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-git-switch-'));
+    const srcRepo = path.join(tmpDir, 'src');
+    const bare1 = path.join(tmpDir, 'bare1.git');
+    const bare2 = path.join(tmpDir, 'bare2.git');
+    const workDir = path.join(tmpDir, 'workspace');
+
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', args, { cwd, stdio: 'pipe' }).toString().trim();
+
+    fs.mkdirSync(srcRepo);
+    git(srcRepo, 'init', '-b', 'main');
+    git(srcRepo, 'config', 'user.email', 'test@example.com');
+    git(srcRepo, 'config', 'user.name', 'Tester');
+    fs.writeFileSync(path.join(srcRepo, 'ver.txt'), 'main-v1');
+    git(srcRepo, 'add', '.');
+    git(srcRepo, 'commit', '-m', 'main commit');
+    const mainSha = git(srcRepo, 'rev-parse', 'HEAD');
+
+    git(srcRepo, 'checkout', '-b', 'staging');
+    fs.writeFileSync(path.join(srcRepo, 'ver.txt'), 'staging-v2');
+    git(srcRepo, 'add', '.');
+    git(srcRepo, 'commit', '-m', 'staging commit');
+    const stagingSha = git(srcRepo, 'rev-parse', 'HEAD');
+
+    git(tmpDir, 'clone', '--bare', srcRepo, bare1);
+    git(tmpDir, 'clone', '--bare', srcRepo, bare2);
+
+    const db = openDatabase(':memory:');
+    const settings = new SettingsService(db, 'k');
+    const docker = new MockDockerDriver();
+    const caddy = new CaddyService(db, settings, docker, 'unix:///var/run/caddy/admin.sock');
+    const appService = new AppService(db, 'k', docker, caddy);
+    const deployService = new DeployService(
+      db,
+      appService,
+      docker,
+      caddy,
+      settings,
+      tmpDir,
+      'mini-render-net',
+      1,
+      false,
+    );
+
+    const prepare = (deployService as unknown as {
+      prepareGitWorkspace: (
+        dir: string,
+        url: string,
+        branch: string,
+        pat: string,
+        onLog: (l: string) => void,
+      ) => Promise<{ commitSha: string; commitMessage: string }>;
+    }).prepareGitWorkspace.bind(deployService);
+
+    const res1 = await prepare(workDir, bare1, 'main', '', () => {});
+    expect(res1.commitSha).toBe(mainSha);
+    expect(fs.readFileSync(path.join(workDir, 'ver.txt'), 'utf8')).toBe('main-v1');
+
+    // Switch to branch 'staging' on bare2 (previously impossible on --depth 1 --branch main clone!)
+    const res2 = await prepare(workDir, bare2, 'staging', '', () => {});
+    expect(res2.commitSha).toBe(stagingSha);
+    expect(fs.readFileSync(path.join(workDir, 'ver.txt'), 'utf8')).toBe('staging-v2');
 
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
