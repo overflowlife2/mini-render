@@ -123,7 +123,7 @@ export class DdnsService {
         if (!sub || !settings.ddns_token) {
           throw new Error('DuckDNS subdomain and token are required');
         }
-        if (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok') {
+        if (!this.demoMode && (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok')) {
           const url = `https://www.duckdns.org/update?domains=${encodeURIComponent(sub)}&token=${encodeURIComponent(settings.ddns_token)}&ip=${encodeURIComponent(ip)}`;
           const res = await this.fetcher(url);
           const body = (await res.text()).trim();
@@ -142,7 +142,7 @@ export class DdnsService {
         if (!settings.ddns_token || !settings.ddns_zone_id || !settings.base_domain) {
           throw new Error('Cloudflare API token, Zone ID, and base_domain are required');
         }
-        if (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok') {
+        if (!this.demoMode && (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok')) {
           await this.upsertCloudflareRecord(
             settings.ddns_token,
             settings.ddns_zone_id,
@@ -163,7 +163,7 @@ export class DdnsService {
         if (!settings.ddns_webhook_url) {
           throw new Error('Custom DDNS webhook URL is required');
         }
-        if (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok') {
+        if (!this.demoMode && (force || ip !== settings.ddns_last_ip || settings.ddns_last_status !== 'ok')) {
           const resolvedUrl = settings.ddns_webhook_url
             .replace(/\{\{ip\}\}/g, encodeURIComponent(ip))
             .replace(/\{\{domain\}\}/g, encodeURIComponent(settings.base_domain));

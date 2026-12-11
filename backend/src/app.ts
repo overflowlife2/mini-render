@@ -126,12 +126,18 @@ export async function createMiniRenderApp(
     );
   }
 
+  const caddyFetcher: FetchLike | undefined =
+    overrides.caddyFetcher ||
+    (config.demoMode || dockerService.isMock
+      ? async () => ({ ok: true, status: 200, text: async () => '' })
+      : undefined);
+
   const caddyService = new CaddyService(
     db,
     settingsService,
     dockerService,
     config.caddyAdminUrl,
-    overrides.caddyFetcher,
+    caddyFetcher,
   );
   const ddnsService = new DdnsService(
     db,
