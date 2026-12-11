@@ -158,79 +158,104 @@ export function buildRestoreOwnershipSql(username: string): string {
   if (!isValidPgIdentifier(username)) {
     throw new Error(`Invalid PostgreSQL role identifier: "${username}"`);
   }
-  const qRole = quotePgIdent(username);
   const litRole = escapeSqlLiteral(username);
   return `
-ALTER SCHEMA public OWNER TO ${qRole};
-GRANT ALL ON SCHEMA public TO ${qRole};
 DO $$
 DECLARE
+  schema_rec record;
   rec record;
 BEGIN
-  FOR rec IN
-    SELECT c.relkind, c.relname
-    FROM pg_class c
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
-      AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
+  FOR schema_rec IN
+    SELECT n.nspname
+    FROM pg_namespace n
+    WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\'
+      AND n.nspname <> 'information_schema'
       AND NOT EXISTS (
         SELECT 1 FROM pg_depend d
-        WHERE d.classid = 'pg_class'::regclass
-          AND d.objid = c.oid
+        WHERE d.classid = 'pg_namespace'::regclass
+          AND d.objid = n.oid
           AND d.deptype = 'e'
       )
   LOOP
-    IF rec.relkind IN ('r', 'p') THEN
-      EXECUTE format('ALTER TABLE public.%I OWNER TO %I', rec.relname, ${litRole});
-    ELSIF rec.relkind = 'S' THEN
-      EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', rec.relname, ${litRole});
-    ELSIF rec.relkind = 'v' THEN
-      EXECUTE format('ALTER VIEW public.%I OWNER TO %I', rec.relname, ${litRole});
-    ELSIF rec.relkind = 'm' THEN
-      EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', rec.relname, ${litRole});
-    ELSIF rec.relkind = 'f' THEN
-      EXECUTE format('ALTER FOREIGN TABLE public.%I OWNER TO %I', rec.relname, ${litRole});
-    END IF;
-  END LOOP;
+    EXECUTE format('ALTER SCHEMA %I OWNER TO %I', schema_rec.nspname, ${litRole});
+    EXECUTE format('GRANT ALL ON SCHEMA %I TO %I', schema_rec.nspname, ${litRole});
 
-  FOR rec IN
-    SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args
-    FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public'
-      AND p.prokind IN ('f', 'p')
-      AND NOT EXISTS (
-        SELECT 1 FROM pg_depend d
-        WHERE d.classid = 'pg_proc'::regclass
-          AND d.objid = p.oid
-          AND d.deptype = 'e'
-      )
-  LOOP
-    EXECUTE format('ALTER ROUTINE public.%I(%s) OWNER TO %I', rec.proname, rec.args, ${litRole});
-  END LOOP;
+    FOR rec IN
+      SELECT c.relkind, c.relname
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = schema_rec.nspname
+        AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_class'::regclass
+            AND d.objid = c.oid
+            AND d.deptype = 'e'
+        )
+    LOOP
+      IF rec.relkind IN ('r', 'p') THEN
+        EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', schema_rec.nspname, rec.relname, ${litRole});
+      ELSIF rec.relkind = 'S' THEN
+        EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', schema_rec.nspname, rec.relname, ${litRole});
+      ELSIF rec.relkind = 'v' THEN
+        EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', schema_rec.nspname, rec.relname, ${litRole});
+      ELSIF rec.relkind = 'm' THEN
+        EXECUTE format('ALTER MATERIALIZED VIEW %I.%I OWNER TO %I', schema_rec.nspname, rec.relname, ${litRole});
+      ELSIF rec.relkind = 'f' THEN
+        EXECUTE format('ALTER FOREIGN TABLE %I.%I OWNER TO %I', schema_rec.nspname, rec.relname, ${litRole});
+      END IF;
+    END LOOP;
 
-  FOR rec IN
-    SELECT t.typname
-    FROM pg_type t
-    JOIN pg_namespace n ON n.oid = t.typnamespace
-    WHERE n.nspname = 'public'
-      AND t.typtype IN ('e', 'd')
-      AND NOT EXISTS (
-        SELECT 1 FROM pg_depend d
-        WHERE d.classid = 'pg_type'::regclass
-          AND d.objid = t.oid
-          AND d.deptype = 'e'
-      )
-  LOOP
-    EXECUTE format('ALTER TYPE public.%I OWNER TO %I', rec.typname, ${litRole});
+    FOR rec IN
+      SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = schema_rec.nspname
+        AND p.prokind IN ('f', 'p')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.objid = p.oid
+            AND d.deptype = 'e'
+        )
+    LOOP
+      EXECUTE format('ALTER ROUTINE %I.%I(%s) OWNER TO %I', schema_rec.nspname, rec.proname, rec.args, ${litRole});
+    END LOOP;
+
+    FOR rec IN
+      SELECT t.typname
+      FROM pg_type t
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname = schema_rec.nspname
+        AND (
+          t.typtype IN ('e', 'd')
+          OR (
+            t.typtype = 'c'
+            AND NOT EXISTS (
+              SELECT 1 FROM pg_class rc
+              WHERE rc.reltype = t.oid
+                AND rc.relkind IN ('r', 'p', 'v', 'm', 'f')
+            )
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+          WHERE d.classid = 'pg_type'::regclass
+            AND d.objid = t.oid
+            AND d.deptype = 'e'
+        )
+    LOOP
+      EXECUTE format('ALTER TYPE %I.%I OWNER TO %I', schema_rec.nspname, rec.typname, ${litRole});
+    END LOOP;
+
+    EXECUTE format('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO %I', schema_rec.nspname, ${litRole});
+    EXECUTE format('GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I TO %I', schema_rec.nspname, ${litRole});
+    EXECUTE format('GRANT ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA %I TO %I', schema_rec.nspname, ${litRole});
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT ALL ON TABLES TO %I', ${litRole}, schema_rec.nspname, ${litRole});
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT ALL ON SEQUENCES TO %I', ${litRole}, schema_rec.nspname, ${litRole});
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT ALL ON FUNCTIONS TO %I', ${litRole}, schema_rec.nspname, ${litRole});
   END LOOP;
 END $$;
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO ${qRole};
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO ${qRole};
-GRANT ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA public TO ${qRole};
-ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON TABLES TO ${qRole};
-ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON SEQUENCES TO ${qRole};
-ALTER DEFAULT PRIVILEGES FOR ROLE ${qRole} IN SCHEMA public GRANT ALL ON FUNCTIONS TO ${qRole};
 `.trim();
 }
 

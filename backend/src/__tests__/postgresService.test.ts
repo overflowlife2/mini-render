@@ -121,11 +121,15 @@ describe('postgresService (DBaaS)', () => {
     expect(args).toContain('ON_ERROR_STOP=1');
 
     const sql = buildRestoreOwnershipSql('mr_kakeibo_u');
-    expect(sql).toContain('ALTER SCHEMA public OWNER TO "mr_kakeibo_u"');
-    expect(sql).toContain('ALTER TABLE public.%I OWNER TO %I');
-    expect(sql).toContain('ALTER SEQUENCE public.%I OWNER TO %I');
-    expect(sql).toContain('ALTER ROUTINE public.%I(%s) OWNER TO %I');
-    expect(sql).toContain('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "mr_kakeibo_u"');
+    expect(sql).toContain('FROM pg_namespace n');
+    expect(sql).not.toContain("n.nspname = 'public'");
+    expect(sql).toContain("EXECUTE format('ALTER SCHEMA %I OWNER TO %I', schema_rec.nspname, 'mr_kakeibo_u')");
+    expect(sql).toContain("EXECUTE format('GRANT ALL ON SCHEMA %I TO %I', schema_rec.nspname, 'mr_kakeibo_u')");
+    expect(sql).toContain('ALTER TABLE %I.%I OWNER TO %I');
+    expect(sql).toContain('ALTER SEQUENCE %I.%I OWNER TO %I');
+    expect(sql).toContain('ALTER ROUTINE %I.%I(%s) OWNER TO %I');
+    expect(sql).toContain('ALTER TYPE %I.%I OWNER TO %I');
+    expect(sql).toContain('GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I TO %I');
 
     expect(() => buildRestoreOwnershipSql('bad;DROP TABLE users;--')).toThrow();
     expect(() =>
