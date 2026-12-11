@@ -13,6 +13,7 @@ import { isValidCronExpression } from '../utils/cronParser';
 import type { AppService } from './appService';
 import type { DeployService } from './deployService';
 import type { SettingsService } from './settingsService';
+import { logger } from '../utils/logger';
 
 export const ALLOWED_PG_EXTENSIONS = new Set([
   'uuid-ossp',
@@ -133,6 +134,27 @@ export interface PgConnectionConfig {
   port: number;
   user: string;
   password: string;
+}
+
+export interface PgAdminClientLike {
+  connect(): Promise<unknown>;
+  query(sql: string, params?: unknown[]): Promise<Pick<QueryResult, 'rows' | 'rowCount'>>;
+  end(): Promise<void>;
+}
+
+export function buildRestoreStagingDbNames(dbName: string): {
+  stagingDbName: string;
+  oldDbName: string;
+} {
+  if (!isValidPgIdentifier(dbName)) {
+    throw new Error(`Invalid PostgreSQL database identifier: "${dbName}"`);
+  }
+  const suffix = crypto.randomBytes(4).toString('hex');
+  const base = dbName.slice(0, 35).replace(/_+$/, '') || 'db';
+  return {
+    stagingDbName: `${base}_rst_${suffix}`,
+    oldDbName: `${base}_old_${suffix}`,
+  };
 }
 
 export function buildRestorePsqlArgs(adminCfg: PgConnectionConfig, dbName: string): string[] {
@@ -265,17 +287,23 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
   constructor(
     private readonly adminCfg: PgConnectionConfig,
     private readonly spawnFn: typeof spawn = spawn,
+    private readonly adminClientFactory?: (database: string) => PgAdminClientLike,
   ) {}
 
-  private async withAdminClient<T>(database: string, fn: (client: Client) => Promise<T>): Promise<T> {
-    const client = new Client({
-      host: this.adminCfg.host,
-      port: this.adminCfg.port,
-      user: this.adminCfg.user,
-      password: this.adminCfg.password,
-      database,
-      connectionTimeoutMillis: 5000,
-    });
+  private async withAdminClient<T>(
+    database: string,
+    fn: (client: PgAdminClientLike) => Promise<T>,
+  ): Promise<T> {
+    const client: PgAdminClientLike = this.adminClientFactory
+      ? this.adminClientFactory(database)
+      : new Client({
+          host: this.adminCfg.host,
+          port: this.adminCfg.port,
+          user: this.adminCfg.user,
+          password: this.adminCfg.password,
+          database,
+          connectionTimeoutMillis: 5000,
+        });
     await client.connect();
     try {
       return await fn(client);
@@ -411,7 +439,7 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
     }
     await this.withAdminClient('postgres', async (client) => {
       await client.query(
-        'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+        'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
         [dbName],
       );
       await client.query(`DROP DATABASE IF EXISTS ${quotePgIdent(dbName)}`);
@@ -544,8 +572,6 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
             this.adminCfg.user,
             '--no-owner',
             '--no-acl',
-            '--clean',
-            '--if-exists',
             dbName,
           ],
           { env: { ...process.env, PGPASSWORD: this.adminCfg.password } },
@@ -596,10 +622,13 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       throw new Error(`Backup file not found: ${inputGzPath}`);
     }
 
-    // Stage & verify full gzip decompression to a temporary SQL file BEFORE launching psql,
-    // so a truncated/corrupt gzip archive never triggers a partial transaction commit.
+    // Stage & verify full gzip decompression to a temporary SQL file BEFORE touching PostgreSQL,
+    // so a truncated/corrupt gzip archive never modifies any database state.
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-pg-restore-'));
     const tempSqlPath = path.join(tempDir, 'restore.sql');
+    const { stagingDbName, oldDbName } = buildRestoreStagingDbNames(dbName);
+    let stagingCreated = false;
+
     try {
       await pipeline(
         fs.createReadStream(inputGzPath),
@@ -608,7 +637,97 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
       );
 
       fs.appendFileSync(tempSqlPath, `\n${buildRestoreOwnershipSql(username)}\n`, 'utf8');
-      await this.runPsqlFile(dbName, tempSqlPath);
+
+      // 1. Provision a clean empty staging DB so older backups restore cleanly even if newer
+      //    tables/objects were later added to custom schemas (e.g. app_data) on the live DB.
+      await this.withAdminClient('postgres', async (client) => {
+        await client.query(
+          `CREATE DATABASE ${quotePgIdent(stagingDbName)} OWNER ${quotePgIdent(username)}`,
+        );
+        stagingCreated = true;
+        await client.query(`REVOKE ALL ON DATABASE ${quotePgIdent(stagingDbName)} FROM PUBLIC`);
+        await client.query(
+          `GRANT ALL PRIVILEGES ON DATABASE ${quotePgIdent(stagingDbName)} TO ${quotePgIdent(username)}`,
+        );
+      });
+
+      await this.withAdminClient(stagingDbName, async (client) => {
+        await client.query(`ALTER SCHEMA public OWNER TO ${quotePgIdent(username)}`);
+        await client.query(`GRANT ALL ON SCHEMA public TO ${quotePgIdent(username)}`);
+      });
+
+      // 2. Restore into the isolated staging database inside a single transaction
+      await this.runPsqlFile(stagingDbName, tempSqlPath);
+
+      // 3. Swap the verified staging database into place atomically
+      await this.withAdminClient('postgres', async (client) => {
+        let connectionsDisabled = false;
+        let renamedOriginal = false;
+        let renamedStaging = false;
+        try {
+          await client.query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = false`);
+          connectionsDisabled = true;
+
+          await client.query(
+            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+            [dbName],
+          );
+          await client.query(
+            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+            [stagingDbName],
+          );
+
+          await client.query(
+            `ALTER DATABASE ${quotePgIdent(dbName)} RENAME TO ${quotePgIdent(oldDbName)}`,
+          );
+          renamedOriginal = true;
+
+          await client.query(
+            `ALTER DATABASE ${quotePgIdent(stagingDbName)} RENAME TO ${quotePgIdent(dbName)}`,
+          );
+          renamedStaging = true;
+          stagingCreated = false;
+        } catch (swapErr) {
+          if (renamedOriginal && !renamedStaging) {
+            await client
+              .query(`ALTER DATABASE ${quotePgIdent(oldDbName)} RENAME TO ${quotePgIdent(dbName)}`)
+              .catch(() => undefined);
+            await client
+              .query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = true`)
+              .catch(() => undefined);
+          } else if (connectionsDisabled && !renamedOriginal) {
+            await client
+              .query(`ALTER DATABASE ${quotePgIdent(dbName)} WITH ALLOW_CONNECTIONS = true`)
+              .catch(() => undefined);
+          }
+          throw swapErr;
+        }
+
+        // Best-effort cleanup of replaced pre-restore database
+        try {
+          await client.query(
+            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+            [oldDbName],
+          );
+          await client.query(`DROP DATABASE IF EXISTS ${quotePgIdent(oldDbName)}`);
+        } catch (cleanupErr) {
+          logger.warn('Failed to drop superseded database after restore swap', {
+            oldDbName,
+            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+          });
+        }
+      });
+    } catch (err) {
+      if (stagingCreated) {
+        await this.withAdminClient('postgres', async (client) => {
+          await client.query(
+            'SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+            [stagingDbName],
+          );
+          await client.query(`DROP DATABASE IF EXISTS ${quotePgIdent(stagingDbName)}`);
+        }).catch(() => undefined);
+      }
+      throw err;
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -845,6 +964,17 @@ export class MockPostgresAdminDriver implements IPostgresAdminDriver {
       out[tName] = tData.owner;
     }
     return out;
+  }
+
+  addTable(
+    dbName: string,
+    tableName: string,
+    columns: TableColumnInfo[] = [{ name: 'id', dataType: 'integer', nullable: false, defaultValue: null }],
+    rows: Array<Record<string, unknown>> = [],
+  ): void {
+    const state = this.dbs.get(dbName);
+    if (!state) throw new Error(`Database "${dbName}" does not exist`);
+    state.tables.set(tableName, { owner: state.username, columns, rows });
   }
 
   async restoreFromFile(dbName: string, username: string, inputGzPath: string): Promise<void> {

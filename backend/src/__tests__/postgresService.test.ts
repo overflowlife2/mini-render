@@ -14,7 +14,9 @@ import { DeployService } from '../services/deployService';
 import {
   buildRestoreOwnershipSql,
   buildRestorePsqlArgs,
+  buildRestoreStagingDbNames,
   MockPostgresAdminDriver,
+  type PgAdminClientLike,
   PostgresService,
   RealPostgresAdminDriver,
 } from '../services/postgresService';
@@ -80,6 +82,13 @@ describe('postgresService (DBaaS)', () => {
 
     const backup = await pgService.createBackup(prod.id);
     expect(backup.sizeBytes).toBeGreaterThan(0);
+
+    // Simulate a schema migration adding a new table after the backup was created
+    pgDriver.addTable(prod.dbName, 'post_backup_audit');
+    expect((await pgService.inspectSchema(prod.id)).tables.map((t) => t.tableName)).toContain(
+      'post_backup_audit',
+    );
+
     await pgService.restoreBackup(prod.id, backup.id);
     expect(pgDriver.getTableOwners(prod.dbName)).toEqual({
       users: prod.username,
@@ -141,9 +150,9 @@ describe('postgresService (DBaaS)', () => {
     ).toThrow();
   });
 
-  it('rejects truncated gzip backups before invoking psql, and stages complete sql + ownership on valid restore', async () => {
+  it('stages restore in a clean empty DB, swaps atomically, and rolls back cleanly on failures', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-real-restore-'));
-    const validSql = 'DROP TABLE IF EXISTS demo;\nCREATE TABLE demo (id int);\nINSERT INTO demo VALUES (1);\n';
+    const validSql = 'CREATE SCHEMA app_data;\nCREATE TABLE app_data.items (id int);\nINSERT INTO app_data.items VALUES (1);\n';
     const validGz = zlib.gzipSync(Buffer.from(validSql, 'utf8'));
 
     const truncatedPath = path.join(tmpDir, 'truncated.sql.gz');
@@ -152,44 +161,159 @@ describe('postgresService (DBaaS)', () => {
     const validPath = path.join(tmpDir, 'valid.sql.gz');
     fs.writeFileSync(validPath, validGz);
 
-    const spawnCalls: Array<{ cmd: string; args: string[]; stagedSql: string }> = [];
-    const fakeSpawn = ((cmd: string, args: string[]) => {
-      const fIdx = args.indexOf('-f');
-      const stagedSql = fIdx >= 0 ? fs.readFileSync(args[fIdx + 1], 'utf8') : '';
-      spawnCalls.push({ cmd, args, stagedSql });
+    const names = buildRestoreStagingDbNames('mr_very_long_application_database_name_for_pg');
+    expect(names.stagingDbName.length).toBeLessThanOrEqual(48);
+    expect(names.oldDbName.length).toBeLessThanOrEqual(48);
 
+    const createAdminRecorder = (failOnQueryMatch?: RegExp) => {
+      const queries: Array<{ db: string; sql: string; params?: unknown[] }> = [];
+      const factory = (database: string): PgAdminClientLike => ({
+        connect: async () => undefined,
+        query: async (sql: string, params?: unknown[]) => {
+          queries.push({ db: database, sql, params });
+          if (failOnQueryMatch && failOnQueryMatch.test(sql)) {
+            throw new Error(`Simulated admin query failure: ${sql}`);
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        end: async () => undefined,
+      });
+      return { queries, factory };
+    };
+
+    const spawnCalls: Array<{ cmd: string; args: string[]; stagedSql: string }> = [];
+    const makeSpawn = (psqlExitCode = 0) =>
+      ((cmd: string, args: string[]) => {
+        const fIdx = args.indexOf('-f');
+        const stagedSql = fIdx >= 0 ? fs.readFileSync(args[fIdx + 1], 'utf8') : '';
+        spawnCalls.push({ cmd, args, stagedSql });
+
+        const proc = new EventEmitter() as EventEmitter & {
+          stderr: PassThrough;
+          stdout: PassThrough;
+        };
+        proc.stderr = new PassThrough();
+        proc.stdout = new PassThrough();
+        setImmediate(() => {
+          if (cmd === 'pg_dump') {
+            proc.stdout.write('-- clean pg_dump output\n');
+            proc.stdout.end();
+          }
+          if (cmd === 'psql' && psqlExitCode !== 0) {
+            proc.stderr.write('psql: simulated schema conflict');
+          }
+          proc.emit('close', cmd === 'psql' ? psqlExitCode : 0);
+        });
+        return proc;
+      }) as unknown as typeof import('node:child_process').spawn;
+
+    // 1. Truncated gzip MUST fail decompression before any DB client or psql spawn
+    const truncRecorder = createAdminRecorder();
+    const truncDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      makeSpawn(0),
+      truncRecorder.factory,
+    );
+    await expect(truncDriver.restoreFromFile('mr_app', 'mr_app_u', truncatedPath)).rejects.toThrow(
+      /unexpected end of file/i,
+    );
+    expect(spawnCalls).toHaveLength(0);
+    expect(truncRecorder.queries).toHaveLength(0);
+
+    // 2. Valid gzip restores into clean staging DB, runs ownership SQL, swaps atomically, and drops old DB
+    const okRecorder = createAdminRecorder();
+    const okDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      makeSpawn(0),
+      okRecorder.factory,
+    );
+    await okDriver.restoreFromFile('mr_app', 'mr_app_u', validPath);
+
+    expect(spawnCalls).toHaveLength(1);
+    const psqlArgs = spawnCalls[0].args;
+    expect(spawnCalls[0].cmd).toBe('psql');
+    expect(psqlArgs).toContain('--single-transaction');
+    expect(psqlArgs).toContain('ON_ERROR_STOP=1');
+    const targetDbArg = psqlArgs[psqlArgs.indexOf('-d') + 1];
+    expect(targetDbArg).toMatch(/^mr_app_rst_[0-9a-f]{8}$/);
+    expect(spawnCalls[0].stagedSql).toContain('INSERT INTO app_data.items VALUES (1);');
+    expect(spawnCalls[0].stagedSql).toContain('ALTER SCHEMA %I OWNER TO %I');
+
+    const sqlLog = okRecorder.queries.map((q) => `[${q.db}] ${q.sql}`);
+    expect(sqlLog.some((s) => s.includes(`CREATE DATABASE "${targetDbArg}" OWNER "mr_app_u"`))).toBe(true);
+    expect(sqlLog.some((s) => s.startsWith(`[${targetDbArg}] ALTER SCHEMA public OWNER TO "mr_app_u"`))).toBe(
+      true,
+    );
+    expect(sqlLog.some((s) => s.includes('ALTER DATABASE "mr_app" WITH ALLOW_CONNECTIONS = false'))).toBe(true);
+    expect(sqlLog.some((s) => s.includes('pg_terminate_backend(pid, 5000)'))).toBe(true);
+    expect(sqlLog.some((s) => /ALTER DATABASE "mr_app" RENAME TO "mr_app_old_[0-9a-f]{8}"/.test(s))).toBe(true);
+    expect(
+      sqlLog.some((s) => s.includes(`ALTER DATABASE "${targetDbArg}" RENAME TO "mr_app"`)),
+    ).toBe(true);
+    expect(sqlLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_old_[0-9a-f]{8}"/.test(s))).toBe(true);
+
+    // 3. Failing psql drops staging DB and never touches live database
+    const failPsqlRecorder = createAdminRecorder();
+    const failPsqlDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      makeSpawn(2),
+      failPsqlRecorder.factory,
+    );
+    await expect(failPsqlDriver.restoreFromFile('mr_app', 'mr_app_u', validPath)).rejects.toThrow(
+      /psql restore exited with code 2/,
+    );
+    const failPsqlLog = failPsqlRecorder.queries.map((q) => q.sql);
+    expect(failPsqlLog.some((s) => s.includes('ALLOW_CONNECTIONS = false'))).toBe(false);
+    expect(failPsqlLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_rst_[0-9a-f]{8}"/.test(s))).toBe(true);
+
+    // 4. Failure during second RENAME restores original DB name + ALLOW_CONNECTIONS = true and drops staging DB
+    const failSwapRecorder = createAdminRecorder(/RENAME TO "mr_app"$/);
+    const failSwapDriver = new RealPostgresAdminDriver(
+      { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
+      makeSpawn(0),
+      failSwapRecorder.factory,
+    );
+    await expect(failSwapDriver.restoreFromFile('mr_app', 'mr_app_u', validPath)).rejects.toThrow(
+      /Simulated admin query failure/,
+    );
+    const swapRollbackLog = failSwapRecorder.queries.map((q) => q.sql);
+    expect(swapRollbackLog.some((s) => /ALTER DATABASE "mr_app_old_[0-9a-f]{8}" RENAME TO "mr_app"/.test(s))).toBe(
+      true,
+    );
+    expect(swapRollbackLog.some((s) => s.includes('ALTER DATABASE "mr_app" WITH ALLOW_CONNECTIONS = true'))).toBe(
+      true,
+    );
+    expect(swapRollbackLog.some((s) => /DROP DATABASE IF EXISTS "mr_app_rst_[0-9a-f]{8}"/.test(s))).toBe(true);
+
+    // 5. backupToFile omits --clean/--if-exists and keeps --no-owner --no-acl
+    const dumpArgsList: string[][] = [];
+    const dumpSpawn = ((cmd: string, args: string[]) => {
+      dumpArgsList.push(args);
       const proc = new EventEmitter() as EventEmitter & {
         stderr: PassThrough;
         stdout: PassThrough;
       };
       proc.stderr = new PassThrough();
       proc.stdout = new PassThrough();
-      setImmediate(() => proc.emit('close', 0));
+      setImmediate(() => {
+        proc.stdout.write('-- clean pg_dump output\n');
+        proc.stdout.end();
+        proc.emit('close', 0);
+      });
       return proc;
     }) as unknown as typeof import('node:child_process').spawn;
-
-    const driver = new RealPostgresAdminDriver(
+    const dumpDriver = new RealPostgresAdminDriver(
       { host: 'postgres', port: 5432, user: 'postgres', password: 'pw' },
-      fakeSpawn,
+      dumpSpawn,
     );
+    const backupGzPath = path.join(tmpDir, 'out', 'clean-backup.sql.gz');
+    await dumpDriver.backupToFile('mr_app', backupGzPath);
+    expect(dumpArgsList[0]).toContain('--no-owner');
+    expect(dumpArgsList[0]).toContain('--no-acl');
+    expect(dumpArgsList[0]).not.toContain('--clean');
+    expect(dumpArgsList[0]).not.toContain('--if-exists');
 
-    // 1. Truncated gzip MUST fail decompression before psql is ever spawned
-    await expect(driver.restoreFromFile('mr_app', 'mr_app_u', truncatedPath)).rejects.toThrow(
-      /unexpected end of file/i,
-    );
-    expect(spawnCalls).toHaveLength(0);
-
-    // 2. Valid gzip stages full SQL + ownership SQL and passes -f to single-transaction psql
-    await driver.restoreFromFile('mr_app', 'mr_app_u', validPath);
-    expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0].cmd).toBe('psql');
-    expect(spawnCalls[0].args).toContain('--single-transaction');
-    expect(spawnCalls[0].args).toContain('ON_ERROR_STOP=1');
-    expect(spawnCalls[0].args).toContain('-f');
-    expect(spawnCalls[0].stagedSql).toContain('INSERT INTO demo VALUES (1);');
-    expect(spawnCalls[0].stagedSql).toContain('ALTER TABLE');
-
-    // 3. Failing pg_dump in backupToFile leaves no partial .sql.gz or .tmp file on disk
+    // 6. Failing pg_dump in backupToFile leaves no partial .sql.gz or .tmp file on disk
     const failBackupSpawn = (() => {
       const proc = new EventEmitter() as EventEmitter & {
         stderr: PassThrough;
