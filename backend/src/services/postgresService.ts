@@ -148,25 +148,104 @@ export interface DbRoleSettingRow {
 }
 
 export interface DbAclEntry {
+  grantorName?: string | null;
   granteeName: string | null;
   privilegeType: string;
   isGrantable: boolean;
 }
 
 export interface DbMetadataCopyInput {
+  ownerName?: string | null;
   connectionLimit: number | null;
   aclEntries: DbAclEntry[];
+  hasExplicitAcl?: boolean;
 }
 
 const ALLOWED_DB_PRIVILEGES = new Set(['CONNECT', 'CREATE', 'TEMPORARY']);
+
+interface NormalizedDbAclEntry {
+  grantorName: string | null;
+  granteeName: string | null;
+  privilegeType: string;
+  isGrantable: boolean;
+  ord: number;
+}
+
+function orderDbAclEntries(entries: DbAclEntry[], ownerName: string | null): NormalizedDbAclEntry[] {
+  const remaining: NormalizedDbAclEntry[] = [];
+  entries.forEach((entry, idx) => {
+    const priv = entry.privilegeType.trim().toUpperCase();
+    if (!ALLOWED_DB_PRIVILEGES.has(priv)) return;
+    remaining.push({
+      grantorName: entry.grantorName?.trim() || null,
+      granteeName: entry.granteeName ?? null,
+      privilegeType: priv,
+      isGrantable: Boolean(entry.isGrantable),
+      ord: idx,
+    });
+  });
+
+  const ordered: NormalizedDbAclEntry[] = [];
+  const grantableHolders = new Map<string, Set<string>>();
+  for (const priv of ALLOWED_DB_PRIVILEGES) {
+    const set = new Set<string>();
+    if (ownerName) set.add(ownerName);
+    grantableHolders.set(priv, set);
+  }
+
+  let pool = remaining;
+  let wave = 0;
+  while (pool.length > 0) {
+    const ready: NormalizedDbAclEntry[] = [];
+    const nextPool: NormalizedDbAclEntry[] = [];
+
+    for (const item of pool) {
+      const isOwnerGrant = !item.grantorName || (ownerName !== null && item.grantorName === ownerName);
+      const holders = grantableHolders.get(item.privilegeType)!;
+      const canGrant = wave === 0 ? isOwnerGrant : Boolean(item.grantorName && holders.has(item.grantorName));
+      if (canGrant) {
+        ready.push(item);
+      } else {
+        nextPool.push(item);
+      }
+    }
+
+    if (ready.length === 0) {
+      if (wave === 0) {
+        wave++;
+        continue;
+      }
+      break;
+    }
+
+    // Emit WITH GRANT OPTION grants before regular grants within the same delegation wave
+    ready.sort((a, b) => Number(b.isGrantable) - Number(a.isGrantable) || a.ord - b.ord);
+    for (const item of ready) {
+      ordered.push(item);
+      if (item.isGrantable && item.granteeName) {
+        grantableHolders.get(item.privilegeType)!.add(item.granteeName);
+      }
+    }
+
+    pool = nextPool;
+    wave++;
+  }
+
+  // Append any remaining entries (e.g. inherited GRANT OPTION via role membership) in original order
+  for (const item of pool) {
+    ordered.push(item);
+  }
+
+  return ordered;
+}
 
 export function buildCopyDbMetadataSql(targetDbName: string, meta: DbMetadataCopyInput): string[] {
   if (!isValidPgIdentifier(targetDbName)) {
     throw new Error(`Invalid PostgreSQL database identifier: "${targetDbName}"`);
   }
   const quotedDb = quotePgIdent(targetDbName);
+  const ownerName = meta.ownerName?.trim() || null;
   const stmts: string[] = [];
-  const seen = new Set<string>();
 
   if (
     typeof meta.connectionLimit === 'number' &&
@@ -176,20 +255,33 @@ export function buildCopyDbMetadataSql(targetDbName: string, meta: DbMetadataCop
     stmts.push(`ALTER DATABASE ${quotedDb} WITH CONNECTION LIMIT ${meta.connectionLimit}`);
   }
 
-  for (const entry of meta.aclEntries) {
-    const priv = entry.privilegeType.trim().toUpperCase();
-    if (!ALLOWED_DB_PRIVILEGES.has(priv)) continue;
+  if (meta.hasExplicitAcl || meta.aclEntries.length > 0) {
+    stmts.push(`REVOKE ALL ON DATABASE ${quotedDb} FROM PUBLIC`);
+    if (ownerName) {
+      stmts.push(`REVOKE ALL ON DATABASE ${quotedDb} FROM ${quotePgDoubleIdent(ownerName)}`);
+    }
 
-    const stmt =
-      entry.granteeName === null
-        ? `GRANT ${priv} ON DATABASE ${quotedDb} TO PUBLIC`
-        : `GRANT ${priv} ON DATABASE ${quotedDb} TO ${quotePgDoubleIdent(entry.granteeName)}${
-            entry.isGrantable ? ' WITH GRANT OPTION' : ''
-          }`;
+    const seen = new Set<string>();
+    const ordered = orderDbAclEntries(meta.aclEntries, ownerName);
+    for (const entry of ordered) {
+      const dedupKey = `${entry.grantorName ?? ''}\0${entry.granteeName ?? ''}\0${entry.privilegeType}\0${entry.isGrantable}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
 
-    if (!seen.has(stmt)) {
-      seen.add(stmt);
-      stmts.push(stmt);
+      const grantStmt =
+        entry.granteeName === null
+          ? `GRANT ${entry.privilegeType} ON DATABASE ${quotedDb} TO PUBLIC`
+          : `GRANT ${entry.privilegeType} ON DATABASE ${quotedDb} TO ${quotePgDoubleIdent(entry.granteeName)}${
+              entry.isGrantable ? ' WITH GRANT OPTION' : ''
+            }`;
+
+      if (entry.grantorName && (!ownerName || entry.grantorName !== ownerName)) {
+        stmts.push(`SET LOCAL SESSION AUTHORIZATION ${escapeSqlLiteral(entry.grantorName)}`);
+        stmts.push(grantStmt);
+        stmts.push('SET LOCAL SESSION AUTHORIZATION DEFAULT');
+      } else {
+        stmts.push(grantStmt);
+      }
     }
   }
 
@@ -877,42 +969,69 @@ export class RealPostgresAdminDriver implements IPostgresAdminDriver {
               await client.query(stmt);
             }
 
-            // Preserve DB connection limit (datconnlimit) and database-level ACLs (datacl) before swap
+            // Preserve DB connection limit (datconnlimit) and database-level ACLs (datacl, including grantor) before swap
             const dbMetaRes = await client.query(
-              'SELECT datconnlimit FROM pg_database WHERE datname = $1',
+              `SELECT
+                 datconnlimit,
+                 datacl IS NOT NULL AS has_explicit_acl,
+                 pg_get_userbyid(datdba) AS owner_name
+               FROM pg_database
+               WHERE datname = $1`,
               [dbName],
             );
-            const rawConnLimit = (dbMetaRes.rows[0] as { datconnlimit?: number | null } | undefined)
-              ?.datconnlimit;
+            const dbMetaRow = dbMetaRes.rows[0] as
+              | {
+                  datconnlimit?: number | null;
+                  has_explicit_acl?: boolean;
+                  owner_name?: string | null;
+                }
+              | undefined;
+            const rawConnLimit = dbMetaRow?.datconnlimit;
             const connectionLimit =
               rawConnLimit !== null && rawConnLimit !== undefined ? Number(rawConnLimit) : null;
+            const hasExplicitAcl = Boolean(dbMetaRow?.has_explicit_acl);
+            const ownerName = dbMetaRow?.owner_name?.trim() || username;
+
+            if (ownerName !== username) {
+              await client.query(`REVOKE ALL ON DATABASE ${quotePgIdent(stagingDbName)} FROM ${quotePgIdent(username)}`);
+              await client.query(
+                `ALTER DATABASE ${quotePgIdent(stagingDbName)} OWNER TO ${quotePgDoubleIdent(ownerName)}`,
+              );
+            }
 
             const aclRes = await client.query(
               `SELECT
+                 pg_get_userbyid(a.grantor) AS grantor_name,
                  CASE WHEN a.grantee = 0 THEN NULL ELSE r.rolname END AS grantee_name,
                  a.privilege_type,
                  a.is_grantable
                FROM pg_database d
-               CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+               CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba)))
+                 WITH ORDINALITY AS a(grantor, grantee, privilege_type, is_grantable, ord)
                LEFT JOIN pg_roles r ON r.oid = a.grantee
                WHERE d.datname = $1
-                 AND (a.grantee = 0 OR r.rolname IS NOT NULL)`,
+                 AND (a.grantee = 0 OR r.rolname IS NOT NULL)
+               ORDER BY a.ord ASC`,
               [dbName],
             );
             const aclEntries: DbAclEntry[] = (
               aclRes.rows as Array<{
+                grantor_name?: string | null;
                 grantee_name?: string | null;
                 privilege_type?: string;
                 is_grantable?: boolean;
               }>
             ).map((row) => ({
+              grantorName: row.grantor_name ?? null,
               granteeName: row.grantee_name ?? null,
               privilegeType: String(row.privilege_type || ''),
               isGrantable: Boolean(row.is_grantable),
             }));
             for (const stmt of buildCopyDbMetadataSql(stagingDbName, {
+              ownerName,
               connectionLimit: Number.isFinite(connectionLimit) ? connectionLimit : null,
               aclEntries,
+              hasExplicitAcl,
             })) {
               await client.query(stmt);
             }

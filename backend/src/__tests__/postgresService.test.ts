@@ -170,28 +170,73 @@ describe('postgresService (DBaaS)', () => {
       `ALTER DATABASE "mr_kakeibo_rst_12345678" SET "search_path" TO ''`,
     ]);
 
+    // Preserves revoked owner CONNECT and topological grantor delegation chains
     expect(
       buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', {
+        ownerName: 'mr_kakeibo_u',
+        hasExplicitAcl: true,
         connectionLimit: 7,
         aclEntries: [
-          { granteeName: 'readonly_role', privilegeType: 'CONNECT', isGrantable: false },
-          { granteeName: 'readonly_role', privilegeType: 'CONNECT', isGrantable: false },
-          { granteeName: 'analytics_role', privilegeType: 'CONNECT', isGrantable: true },
-          { granteeName: null, privilegeType: 'TEMPORARY', isGrantable: false },
+          // Intentionally list delegated grant BEFORE owner's WITH GRANT OPTION to test ordering
+          {
+            grantorName: 'delegator_role',
+            granteeName: 'readonly_role',
+            privilegeType: 'CONNECT',
+            isGrantable: false,
+          },
+          {
+            grantorName: 'delegator_role',
+            granteeName: 'readonly_role',
+            privilegeType: 'CONNECT',
+            isGrantable: false,
+          },
+          {
+            grantorName: 'mr_kakeibo_u',
+            granteeName: 'delegator_role',
+            privilegeType: 'CONNECT',
+            isGrantable: true,
+          },
+          {
+            grantorName: 'mr_kakeibo_u',
+            granteeName: 'mr_kakeibo_u',
+            privilegeType: 'CREATE',
+            isGrantable: false,
+          },
+          {
+            grantorName: 'mr_kakeibo_u',
+            granteeName: null,
+            privilegeType: 'TEMPORARY',
+            isGrantable: false,
+          },
         ],
       }),
     ).toEqual([
       `ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 7`,
-      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "readonly_role"`,
-      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "analytics_role" WITH GRANT OPTION`,
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM PUBLIC`,
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM "mr_kakeibo_u"`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "delegator_role" WITH GRANT OPTION`,
+      `GRANT CREATE ON DATABASE "mr_kakeibo_rst_12345678" TO "mr_kakeibo_u"`,
       `GRANT TEMPORARY ON DATABASE "mr_kakeibo_rst_12345678" TO PUBLIC`,
+      `SET LOCAL SESSION AUTHORIZATION 'delegator_role'`,
+      `GRANT CONNECT ON DATABASE "mr_kakeibo_rst_12345678" TO "readonly_role"`,
+      `SET LOCAL SESSION AUTHORIZATION DEFAULT`,
     ]);
-    expect(buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: -1, aclEntries: [] })).toEqual(
-      [],
-    );
-    expect(buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: 0, aclEntries: [] })).toEqual(
-      [`ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 0`],
-    );
+
+    // All privileges explicitly revoked ({}): REVOKE ALL runs and no GRANTs are emitted
+    expect(
+      buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', {
+        ownerName: 'mr_kakeibo_u',
+        hasExplicitAcl: true,
+        connectionLimit: -1,
+        aclEntries: [],
+      }),
+    ).toEqual([
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM PUBLIC`,
+      `REVOKE ALL ON DATABASE "mr_kakeibo_rst_12345678" FROM "mr_kakeibo_u"`,
+    ]);
+    expect(
+      buildCopyDbMetadataSql('mr_kakeibo_rst_12345678', { connectionLimit: 0, aclEntries: [] }),
+    ).toEqual([`ALTER DATABASE "mr_kakeibo_rst_12345678" WITH CONNECTION LIMIT 0`]);
   });
 
   it('stages restore in a clean empty DB, swaps atomically, and rolls back cleanly on failures', async () => {
@@ -230,19 +275,36 @@ describe('postgresService (DBaaS)', () => {
               rowCount: 2,
             };
           }
-          if (sql.includes('SELECT datconnlimit FROM pg_database')) {
+          if (sql.includes('datconnlimit') && sql.includes('FROM pg_database')) {
             return {
-              rows: [{ datconnlimit: 7 }],
+              rows: [{ datconnlimit: 7, has_explicit_acl: true, owner_name: 'mr_app_u' }],
               rowCount: 1,
             };
           }
           if (sql.includes('aclexplode(')) {
             return {
               rows: [
-                { grantee_name: 'readonly_role', privilege_type: 'CONNECT', is_grantable: false },
-                { grantee_name: 'mr_app_u', privilege_type: 'CONNECT', is_grantable: false },
+                // Owner CONNECT intentionally revoked; only CREATE remains
+                {
+                  grantor_name: 'mr_app_u',
+                  grantee_name: 'mr_app_u',
+                  privilege_type: 'CREATE',
+                  is_grantable: false,
+                },
+                {
+                  grantor_name: 'mr_app_u',
+                  grantee_name: 'delegator_role',
+                  privilege_type: 'CONNECT',
+                  is_grantable: true,
+                },
+                {
+                  grantor_name: 'delegator_role',
+                  grantee_name: 'readonly_role',
+                  privilege_type: 'CONNECT',
+                  is_grantable: false,
+                },
               ],
-              rowCount: 2,
+              rowCount: 3,
             };
           }
           return { rows: [], rowCount: 0 };
@@ -344,17 +406,40 @@ describe('postgresService (DBaaS)', () => {
     const copyConnLimitIdx = sqlLog.findIndex((s) =>
       s.includes(`ALTER DATABASE "${targetDbArg}" WITH CONNECTION LIMIT 7`),
     );
+    const revokeOwnerIdx = sqlLog.findIndex((s) =>
+      s.includes(`REVOKE ALL ON DATABASE "${targetDbArg}" FROM "mr_app_u"`),
+    );
+    const delegatorGrantIdx = sqlLog.findIndex((s) =>
+      s.includes(
+        `GRANT CONNECT ON DATABASE "${targetDbArg}" TO "delegator_role" WITH GRANT OPTION`,
+      ),
+    );
+    const setAuthIdx = sqlLog.findIndex((s) =>
+      s.includes(`SET LOCAL SESSION AUTHORIZATION 'delegator_role'`),
+    );
     const copyReadonlyGrantIdx = sqlLog.findIndex((s) =>
       s.includes(`GRANT CONNECT ON DATABASE "${targetDbArg}" TO "readonly_role"`),
+    );
+    const resetAuthIdx = sqlLog.findIndex((s) =>
+      s.includes(`SET LOCAL SESSION AUTHORIZATION DEFAULT`),
     );
     expect(copyRoleSettingIdx).toBeGreaterThan(disallowIdx);
     expect(copyDbSettingIdx).toBeGreaterThan(disallowIdx);
     expect(copyConnLimitIdx).toBeGreaterThan(disallowIdx);
-    expect(copyReadonlyGrantIdx).toBeGreaterThan(disallowIdx);
+    expect(revokeOwnerIdx).toBeGreaterThan(copyConnLimitIdx);
+    expect(delegatorGrantIdx).toBeGreaterThan(revokeOwnerIdx);
+    expect(setAuthIdx).toBeGreaterThan(delegatorGrantIdx);
+    expect(copyReadonlyGrantIdx).toBeGreaterThan(setAuthIdx);
+    expect(resetAuthIdx).toBeGreaterThan(copyReadonlyGrantIdx);
+    // Revoked owner CONNECT must stay revoked inside the swap transaction
+    expect(
+      sqlLog
+        .slice(disallowIdx, commitIdx)
+        .some((s) => s.includes(`GRANT CONNECT ON DATABASE "${targetDbArg}" TO "mr_app_u"`)),
+    ).toBe(false);
     expect(renameOldIdx).toBeGreaterThan(copyRoleSettingIdx);
     expect(renameOldIdx).toBeGreaterThan(copyDbSettingIdx);
-    expect(renameOldIdx).toBeGreaterThan(copyConnLimitIdx);
-    expect(renameOldIdx).toBeGreaterThan(copyReadonlyGrantIdx);
+    expect(renameOldIdx).toBeGreaterThan(resetAuthIdx);
     expect(renameStagingIdx).toBeGreaterThan(renameOldIdx);
     expect(commitIdx).toBeGreaterThan(renameStagingIdx);
     expect(dropOldIdx).toBeGreaterThan(commitIdx);
